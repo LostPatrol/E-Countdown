@@ -8,11 +8,7 @@ constexpr float PreviewBarHeight = 16.0f;
 // Produce a clean 3x crop of an offline UMG fixture for visual inspection.
 bool RenderPreview(const FString& Path)
 {
-    if (!FSlateApplication::IsInitialized())
-    {
-        auto& Module = FModuleManager::LoadModuleChecked<ISlateRHIRendererModule>(TEXT("SlateRHIRenderer"));
-        FSlateApplication::InitializeAsStandaloneApplication(Module.CreateSlateRHIRenderer());
-    }
+    InitializeOffscreenSlate();
     auto* Class = LoadClass<UUserWidget>(nullptr, TEXT("/Game/ECountdown/WBP_Countdown.WBP_Countdown_C"));
     if (!Class)
     {

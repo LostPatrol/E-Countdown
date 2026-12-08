@@ -7,14 +7,16 @@
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "Blueprint/WidgetTree.h"
-#include "Components/PanelWidget.h"
+#include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
 #include "Components/ProgressBar.h"
-#include "Components/SizeBox.h"
 #include "Components/TextBlock.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/DataAsset.h"
 #include "Framework/Application/SlateApplication.h"
+#include "GameFramework/HUD.h"
 #include "GameFramework/PlayerController.h"
 #include "ImageUtils.h"
 #include "Interfaces/ISlateRHIRendererModule.h"
@@ -25,8 +27,6 @@
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_IfThenElse.h"
-#include "K2Node_MacroInstance.h"
-#include "K2Node_MakeStruct.h"
 #include "K2Node_Self.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
@@ -61,14 +61,14 @@ struct HoldBarLayout
 {
     const TCHAR* PackagePath;
     const TCHAR* ProgressField;
-    const TCHAR* CacheField;
+    const TCHAR* RootField;
 };
 
 // Preserve the dedicated hold indicator and support both stock interaction prompts.
 constexpr HoldBarLayout HoldBarLayouts[] = {
-    {TEXT("/Game/UI/MainOnscreenHUD/HUD_ActionHoldProgress"), TEXT("HoldingProgress"), TEXT("HoldHud")},
-    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_WithDescription"), TEXT("Use_Progress"), TEXT("DescribedHud")},
-    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_Simple"), TEXT("ProgressBar_1"), TEXT("SimpleHud")}
+    {TEXT("/Game/UI/MainOnscreenHUD/HUD_ActionHoldProgress"), TEXT("HoldingProgress"), TEXT("HUD_ActionHoldProgress")},
+    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_WithDescription"), TEXT("Use_Progress"), TEXT("Usable")},
+    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_Simple"), TEXT("ProgressBar_1"), TEXT("BS_UsableItem_384")}
 };
 
 // Pair the stock field names with their editor-only reflected declaration.
@@ -77,15 +77,36 @@ struct HoldBarBinding
     const HoldBarLayout* Layout;
     UClass* WidgetClass;
 };
-// Sample the HUD several times per displayed tenth and look for rebuilt HUDs separately.
+// Each local poll reads the current HUD and advances the estimator several times per displayed tenth.
 constexpr TCHAR PollSeconds[] = TEXT("0.0333333");
-constexpr TCHAR HudSearchSeconds[] = TEXT("0.25");
-// Layout dimensions in viewport UI units for an unscaled 16-unit bar.
+// Layout dimensions in the original HUD canvas units for an unscaled 16-unit bar.
 constexpr int32 LabelFontSize = 16;
 constexpr TCHAR ReferenceBarHeight[] = TEXT("16.0");
 constexpr TCHAR GapBelowBar[] = TEXT("1.0");
-constexpr TCHAR LabelExtent[] = TEXT("(X=96.0,Y=24.0)");
 constexpr TCHAR CenterTop[] = TEXT("(X=0.5,Y=0.0)");
+
+// The two stock HUD actors own separate root widget classes and reflected root properties.
+struct StockHudLayout
+{
+    const TCHAR* ActorPath;
+    const TCHAR* RootPath;
+    const TCHAR* RootField;
+    bool bMission;
+};
+
+// Read the root from the local player controller's HUD, including the Space Rig override.
+constexpr StockHudLayout StockHudLayouts[] = {
+    {TEXT("/Game/UI/MainOnscreenHUD/BP_HUD"), TEXT("/Game/UI/MainOnscreenHUD/HUD_Main"), TEXT("HudWidget"), true},
+    {TEXT("/Game/UI/HUD_SpaceRig/BP_HUD_SpaceRig"), TEXT("/Game/UI/HUD_SpaceRig/HUD_SpaceRig"), TEXT("HUD"), false}
+};
+
+// Reflected editor substitutes for one stock HUD and its widget hierarchy.
+struct StockHudBinding
+{
+    const StockHudLayout* Layout;
+    UClass* ActorClass;
+    UClass* RootClass;
+};
 
 using K2 = UEdGraphSchema_K2;
 using KMath = UKismetMathLibrary;
@@ -167,7 +188,7 @@ UEdGraphPin* Choose(UEdGraph* Graph, UEdGraphPin* Condition, UEdGraphPin* A,
     return Out(Select);
 }
 
-// Compose a viewport coordinate or uniform text scale.
+// Compose a local coordinate or uniform text scale.
 UEdGraphPin* Vector(UEdGraph* Graph, UEdGraphPin* X, UEdGraphPin* Y)
 {
     auto* MakeVector = Call(Graph, KMath::StaticClass(), TEXT("MakeVector2D"));
@@ -176,7 +197,7 @@ UEdGraphPin* Vector(UEdGraph* Graph, UEdGraphPin* X, UEdGraphPin* Y)
     return Out(MakeVector);
 }
 
-// Split a viewport coordinate into its measured axes.
+// Split a coordinate into its measured axes.
 UK2Node_CallFunction* Split(UEdGraph* Graph, UEdGraphPin* Value)
 {
     auto* Break = Call(Graph, KMath::StaticClass(), TEXT("BreakVector2D"));
@@ -185,12 +206,29 @@ UK2Node_CallFunction* Split(UEdGraph* Graph, UEdGraphPin* Value)
 }
 
 // Define the editor substitute for each stock progress-bar import.
-UClass* MakeStockHud(const HoldBarLayout& Layout)
+UClass* MakeStockBar(const HoldBarLayout& Layout)
 {
     auto* BP = Make(Layout.PackagePath, UUserWidget::StaticClass());
     Member(BP, Layout.ProgressField, K2::PC_Object, UProgressBar::StaticClass());
     Compile(BP, true);
     return BP->GeneratedClass;
+}
+
+// Declare the stock HUD actor's live root pointer and its three nested prompt fields.
+StockHudBinding MakeStockHud(const StockHudLayout& Layout, TArrayView<const HoldBarBinding> Bars)
+{
+    auto* RootParent = Layout.bMission ? UFSDMainHUDWidget::StaticClass() : UUserWidget::StaticClass();
+    auto* Root = Make(Layout.RootPath, RootParent);
+    for (const auto& Bar : Bars)
+        Member(Root, Bar.Layout->RootField, K2::PC_Object, Bar.WidgetClass);
+    Compile(Root, true);
+
+    UClass* RootClass = Root->GeneratedClass;
+    auto* Hud = Make(Layout.ActorPath, AHUD::StaticClass());
+    auto* RootFieldType = Layout.bMission ? RootParent : RootClass;
+    Member(Hud, Layout.RootField, K2::PC_Object, RootFieldType);
+    Compile(Hud, true);
+    return {&Layout, Hud->GeneratedClass, RootClass};
 }
 
 // Build the label as a noninteractive UMG text block with centered justification.
@@ -254,13 +292,18 @@ int32 UCountdownAuthorCommandlet::Main(const FString& Params)
         return RenderPreview(OutputPath) ? 0 : 1;
     if (FParse::Value(*Params, TEXT("RegistryInput="), InputPath) && FParse::Value(*Params, TEXT("RegistryOutput="), OutputPath))
         return WriteRegistry(InputPath, OutputPath) ? 0 : 1;
-    TArray<HoldBarBinding> Stock;
+    TArray<HoldBarBinding> Bars;
     for (const auto& Layout : HoldBarLayouts)
-        Stock.Add({&Layout, MakeStockHud(Layout)});
+        Bars.Add({&Layout, MakeStockBar(Layout)});
+    TArray<StockHudBinding> StockHuds;
+    for (const auto& Layout : StockHudLayouts)
+        StockHuds.Add(MakeStockHud(Layout, Bars));
     auto* Label = MakeLabel();
-    auto* Controller = MakeController(Stock, Label);
+    auto* Controller = MakeController(Bars, StockHuds, Label);
     Compile(Make(RigPath, Controller), true);
-    if (!VerifyCountdown(Controller) || !VerifyHoldBars(Controller, Stock)) return 1;
+    if (!VerifyCountdown(Controller) || !VerifyHudBinding(Controller, Bars, StockHuds, Label)) return 1;
+    if (FParse::Param(*Params, TEXT("VerifyHudRendering")) &&
+        !VerifyHudRendering(Controller, Bars, StockHuds[0], Label)) return 1;
     UE_LOG(LogTemp, Display, TEXT("E_COUNTDOWN_GENERATED"));
     return 0;
 }

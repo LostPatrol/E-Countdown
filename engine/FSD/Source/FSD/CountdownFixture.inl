@@ -75,72 +75,212 @@ bool VerifyCountdown(UClass* Controller)
     return bPassed;
 }
 
-// Exercise visible-bar selection and verify the context widgets only count the local player's hold.
-bool VerifyHoldBars(UClass* Controller, TArrayView<const HoldBarBinding> Bindings)
+// Construct the relevant part of one stock HUD without assigning an owner to its nested prompts.
+struct CountdownHudFixture
+{
+    UObject* Actor = nullptr;
+    UUserWidget* Root = nullptr;
+    UCanvasPanel* Canvas = nullptr;
+    TArray<UUserWidget*> Prompts;
+    TArray<UProgressBar*> Bars;
+};
+
+// Build a minimal HUD hierarchy using the same reflected field names as the stock widgets.
+CountdownHudFixture MakeHudFixture(const StockHudBinding& Binding, TArrayView<const HoldBarBinding> Bars)
+{
+    CountdownHudFixture Fixture;
+    Fixture.Actor = Binding.ActorClass->GetDefaultObject();
+    Fixture.Root = NewObject<UUserWidget>(GetTransientPackage(), Binding.RootClass);
+    Fixture.Root->Initialize();
+    Fixture.Canvas = Fixture.Root->WidgetTree->ConstructWidget<UCanvasPanel>();
+    Fixture.Root->WidgetTree->RootWidget = Fixture.Canvas;
+    FixtureField<FObjectProperty>(Binding.ActorClass, Binding.Layout->RootField)
+        ->SetObjectPropertyValue_InContainer(Fixture.Actor, Fixture.Root);
+
+    for (const auto& Bar : Bars)
+    {
+        auto* Prompt = NewObject<UUserWidget>(Fixture.Root->WidgetTree, Bar.WidgetClass);
+        Prompt->Initialize();
+        auto* Progress = Prompt->WidgetTree->ConstructWidget<UProgressBar>();
+        Prompt->WidgetTree->RootWidget = Progress;
+        Prompt->SetVisibility(ESlateVisibility::HitTestInvisible);
+        FixtureField<FObjectProperty>(Bar.WidgetClass, Bar.Layout->ProgressField)
+            ->SetObjectPropertyValue_InContainer(Prompt, Progress);
+        FixtureField<FObjectProperty>(Binding.RootClass, Bar.Layout->RootField)
+            ->SetObjectPropertyValue_InContainer(Fixture.Root, Prompt);
+        auto* Slot = Fixture.Canvas->AddChildToCanvas(Prompt);
+        Slot->SetSize(FVector2D(160.0f, 16.0f));
+        Slot->SetPosition(FVector2D(60.0f, 40.0f));
+        Fixture.Prompts.Add(Prompt);
+        Fixture.Bars.Add(Progress);
+    }
+    return Fixture;
+}
+
+// Log one targeted regression check using the generated Blueprint bytecode.
+bool CheckHudFixture(const TCHAR* Name, bool bPass)
+{
+    UE_LOG(LogTemp, Display, TEXT("E_COUNTDOWN_HUD_FIXTURE %s %s"), Name, bPass ? TEXT("PASS") : TEXT("FAIL"));
+    return bPass;
+}
+
+// Verify the new HUD lookup, guest fallback, attachment and coordinate transform without running DRG.
+bool VerifyHudBinding(UClass* Controller, TArrayView<const HoldBarBinding> Bars,
+    TArrayView<const StockHudBinding> Huds, UClass* LabelClass)
 {
     auto* Instance = Controller->GetDefaultObject();
-    TArray<UProgressBar*> Bars;
-    TArray<USizeBox*> Panels;
-    for (const auto& Binding : Bindings)
+    TArray<CountdownHudFixture> Fixtures;
+    bool bPassed = true;
+    for (const auto& Hud : Huds)
     {
-        auto* Hud = NewObject<UUserWidget>(GetTransientPackage(), Binding.WidgetClass);
-        Hud->SetVisibility(ESlateVisibility::HitTestInvisible);
-        auto* Panel = NewObject<USizeBox>(Hud);
-        auto* Bar = NewObject<UProgressBar>(Hud);
-        Panel->AddChild(Bar);
-        Panels.Add(Panel);
-        Bars.Add(Bar);
-        FixtureField<FObjectProperty>(Binding.WidgetClass, Binding.Layout->ProgressField)
-            ->SetObjectPropertyValue_InContainer(Hud, Bar);
-        FixtureField<FObjectProperty>(Controller, Binding.Layout->CacheField)
-            ->SetObjectPropertyValue_InContainer(Instance, Hud);
+        const auto& Fixture = Fixtures.Add_GetRef(MakeHudFixture(Hud, Bars));
+        auto* Read = Instance->FindFunction(TEXT("ReadHudWidgets"));
+        FStructOnScope Args(Read);
+        FixtureParam<FObjectProperty, UObject*>(Read, Args, TEXT("PlayerHud")) = Fixture.Actor;
+        Instance->ProcessEvent(Read, Args.GetStructMemory());
+        for (int32 Index = 0; Index < Bars.Num(); ++Index)
+        {
+            auto* Prompt = Fixture.Prompts[Index];
+            bPassed &= CheckHudFixture(Bars[Index].Layout->RootField,
+                Prompt->GetOwningPlayer() == nullptr &&
+                FixtureParam<FObjectProperty, UObject*>(Read, Args, Bars[Index].Layout->RootField) == Prompt);
+        }
     }
 
-    const auto Pick = [&](bool bDescribed, bool bSimple) {
-        auto* Function = Instance->FindFunction(TEXT("PickHoldBar"));
-        FStructOnScope Args(Function);
-        FixtureField<FBoolProperty>(Function, TEXT("AllowDescribed"))
-            ->SetPropertyValue_InContainer(Args.GetStructMemory(), bDescribed);
-        FixtureField<FBoolProperty>(Function, TEXT("AllowSimple"))
-            ->SetPropertyValue_InContainer(Args.GetStructMemory(), bSimple);
-        Instance->ProcessEvent(Function, Args.GetStructMemory());
-        return FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Bar"));
-    };
-    const auto Check = [](const TCHAR* Name, bool bPass) {
-        UE_LOG(LogTemp, Display, TEXT("E_COUNTDOWN_HUD_FIXTURE %s %s"), Name, bPass ? TEXT("PASS") : TEXT("FAIL"));
-        return bPass;
-    };
-
-    bool bPassed = Check(TEXT("dedicated bar wins concurrent routes"), Pick(true, true) == Bars[0]);
-    Bars[0]->SetVisibility(ESlateVisibility::Collapsed);
-    bPassed &= Check(TEXT("context bar with description"), Pick(true, true) == Bars[1]);
-    Panels[1]->SetVisibility(ESlateVisibility::Hidden);
-    bPassed &= Check(TEXT("simplified context bar"), Pick(true, true) == Bars[2]);
-    bPassed &= Check(TEXT("context bars ineligible"), Pick(false, false) == nullptr);
-    Bars[2]->SetVisibility(ESlateVisibility::Hidden);
-    bPassed &= Check(TEXT("hidden parent suppresses described bar"), Pick(true, true) == nullptr);
-
-    // Exercise the actual K2 state gate independently of viewport placement.
     auto* Pawn = GetMutableDefault<APlayerCharacter>();
     auto* Use = NewObject<UCharacterUseComponent>(Pawn);
-    Pawn->AddOwnedComponent(Use);
-    const auto Context = [&](const TCHAR* Output) {
+    Pawn->FixtureUse = Use;
+    const auto Context = [&](UUsableComponentBase* ExpectedActive, bool bExpectedAllow) {
         auto* Function = Instance->FindFunction(TEXT("GetInteractionContext"));
         FStructOnScope Args(Function);
         FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Pawn")) = Pawn;
         Instance->ProcessEvent(Function, Args.GetStructMemory());
-        return FixtureField<FBoolProperty>(Function, Output)->GetPropertyValue_InContainer(Args.GetStructMemory());
+        return FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Active")) == ExpectedActive &&
+            FixtureField<FBoolProperty>(Function, TEXT("AllowContext"))->GetPropertyValue_InContainer(Args.GetStructMemory()) == bExpectedAllow;
     };
-    bPassed &= Check(TEXT("idle prompt has no described countdown"), !Context(TEXT("AllowDescribed")));
+    bPassed &= CheckHudFixture(TEXT("guest context remains eligible before active usable arrives"), Context(nullptr, true));
     Use->FixtureUsable = NewObject<USingleUsableComponent>(Pawn);
-    bPassed &= Check(TEXT("local interaction enables described bar"), Context(TEXT("AllowDescribed")));
-    Use->FixtureUsable = nullptr;
-    Use->bFixtureDepositing = true;
-    bPassed &= Check(TEXT("deposit without a usable enables the context bar"), Context(TEXT("AllowDescribed")));
+    bPassed &= CheckHudFixture(TEXT("pawn getter supplies live rate source"), Context(Use->FixtureUsable, true));
     Pawn->bFixtureDown = true;
-    bPassed &= Check(TEXT("incoming revive cannot enable a context countdown"),
-        !Context(TEXT("AllowDescribed")) && !Context(TEXT("AllowSimple")));
+    bPassed &= CheckHudFixture(TEXT("incoming revive cannot enable a context countdown"), Context(nullptr, false));
     Pawn->bFixtureDown = false;
-    Pawn->RemoveOwnedComponent(Use);
+    Pawn->FixtureUse = nullptr;
+
+    auto* Label = NewObject<UUserWidget>(GetTransientPackage(), LabelClass);
+    const auto Attach = [&](UCanvasPanel* Canvas) {
+        auto* Function = Instance->FindFunction(TEXT("AttachLabel"));
+        FStructOnScope Args(Function);
+        FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Label")) = Label;
+        FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Canvas")) = Canvas;
+        Instance->ProcessEvent(Function, Args.GetStructMemory());
+        auto* Slot = Cast<UCanvasPanelSlot>(Label->Slot);
+        return Label->GetParent() == Canvas && Slot && Slot->GetAutoSize() &&
+            Slot->GetAlignment().Equals(FVector2D(0.5f, 0.0f));
+    };
+    bPassed &= CheckHudFixture(TEXT("attach the label to the native prompt canvas"), Attach(Fixtures[0].Canvas));
+    Label->RemoveFromParent();
+    bPassed &= CheckHudFixture(TEXT("reattach a still-valid detached label"), Attach(Fixtures[0].Canvas));
+    bPassed &= CheckHudFixture(TEXT("move one label to a replaced HUD canvas"), Attach(Fixtures[1].Canvas) &&
+        Fixtures[0].Canvas->GetChildrenCount() == Bars.Num() && Fixtures[1].Canvas->GetChildrenCount() == Bars.Num() + 1);
+
+    // Exercise the real Blueprint conversion with both the canvas and the bar scaled and translated.
+    auto* Measure = Instance->FindFunction(TEXT("MeasureBarOnCanvas"));
+    FStructOnScope MeasureArgs(Measure);
+    const auto Canvas = FGeometry::MakeRoot(FVector2D(512.0f, 384.0f),
+        FSlateLayoutTransform(2.0f, FVector2D(200.0f, 80.0f)));
+    const auto Bar = Canvas.MakeChild(FVector2D(144.0f, 16.0f),
+        FSlateLayoutTransform(1.25f, FVector2D(50.0f, 30.0f)));
+    FixtureParam<FStructProperty, FGeometry>(Measure, MeasureArgs, TEXT("BarGeometry")) = Bar;
+    FixtureParam<FStructProperty, FGeometry>(Measure, MeasureArgs, TEXT("CanvasGeometry")) = Canvas;
+    Instance->ProcessEvent(Measure, MeasureArgs.GetStructMemory());
+    const auto Position = FixtureParam<FStructProperty, FVector2D>(Measure, MeasureArgs, TEXT("Position"));
+    const auto Scale = FixtureParam<FFloatProperty, float>(Measure, MeasureArgs, TEXT("Scale"));
+    bPassed &= CheckHudFixture(TEXT("bar bottom center and size in the native canvas"),
+        Position.Equals(FVector2D(140.0f, 51.0f), 0.01f) && FMath::IsNearlyEqual(Scale, 1.25f));
+    return bPassed;
+}
+
+// Start Slate for a commandlet that renders its widgets to an offscreen target.
+void InitializeOffscreenSlate()
+{
+    if (FSlateApplication::IsInitialized()) return;
+    auto& Module = FModuleManager::LoadModuleChecked<ISlateRHIRendererModule>(TEXT("SlateRHIRenderer"));
+    FSlateApplication::InitializeAsStandaloneApplication(Module.CreateSlateRHIRenderer());
+}
+
+// Validate that a painted stock-style bar produces a visible, positioned countdown in the same canvas.
+bool VerifyHudRendering(UClass* Controller, TArrayView<const HoldBarBinding> Bars, const StockHudBinding& Hud, UClass* LabelClass)
+{
+    InitializeOffscreenSlate();
+    const auto Fixture = MakeHudFixture(Hud, Bars);
+    auto* Instance = Controller->GetDefaultObject();
+    const FVector2D TargetSize(320.0f, 160.0f);
+    auto* Target = FWidgetRenderer::CreateTargetFor(TargetSize, TF_Bilinear, true);
+    auto* Renderer = new FWidgetRenderer(true, true);
+    const auto SlateRoot = Fixture.Root->TakeWidget();
+
+    const auto Select = [&](bool bAllowContext) {
+        auto* Function = Instance->FindFunction(TEXT("PickHoldBar"));
+        FStructOnScope Args(Function);
+        for (int32 Index = 0; Index < Bars.Num(); ++Index)
+            FixtureParam<FObjectProperty, UObject*>(Function, Args, Bars[Index].Layout->RootField) = Fixture.Prompts[Index];
+        FixtureField<FBoolProperty>(Function, TEXT("AllowContext"))->SetPropertyValue_InContainer(Args.GetStructMemory(), bAllowContext);
+        Instance->ProcessEvent(Function, Args.GetStructMemory());
+        return Cast<UProgressBar>(FixtureParam<FObjectProperty, UObject*>(Function, Args, TEXT("Bar")));
+    };
+    const auto Render = [&](int32 ActivePrompt) {
+        for (int32 Index = 0; Index < Bars.Num(); ++Index)
+            Fixture.Prompts[Index]->SetVisibility(Index == ActivePrompt ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
+        Renderer->DrawWidget(Target, SlateRoot, TargetSize, 0.0f);
+        FlushRenderingCommands();
+        return Select(true);
+    };
+
+    // The normal guest prompt has a stock progress stream even before the active-usable pointer is present.
+    auto* Bar = Render(1);
+    bool bPassed = CheckHudFixture(TEXT("rendered described prompt selected without a nested owner"),
+        Bar == Fixture.Bars[1] && Fixture.Prompts[1]->GetOwningPlayer() == nullptr);
+    bPassed &= CheckHudFixture(TEXT("downed state ignores a visible contextual bar"), Select(false) == nullptr);
+    if (!Bar)
+    {
+        BeginCleanup(Renderer);
+        return false;
+    }
+
+    auto* Label = NewObject<UUserWidget>(GetTransientPackage(), LabelClass);
+    Label->Initialize();
+    FixtureField<FObjectProperty>(Controller, TEXT("Label"))->SetObjectPropertyValue_InContainer(Instance, Label);
+    auto* Attach = Instance->FindFunction(TEXT("AttachLabel"));
+    FStructOnScope AttachArgs(Attach);
+    FixtureParam<FObjectProperty, UObject*>(Attach, AttachArgs, TEXT("Label")) = Label;
+    FixtureParam<FObjectProperty, UObject*>(Attach, AttachArgs, TEXT("Canvas")) = Fixture.Canvas;
+    Instance->ProcessEvent(Attach, AttachArgs.GetStructMemory());
+
+    const auto Sample = [&](float Progress, float Now) {
+        auto* Estimate = Instance->FindFunction(TEXT("UpdateEstimate"));
+        FStructOnScope Args(Estimate);
+        FixtureParam<FObjectProperty, UObject*>(Estimate, Args, TEXT("Source")) = Bar;
+        FixtureParam<FFloatProperty, float>(Estimate, Args, TEXT("Progress")) = Progress;
+        FixtureParam<FFloatProperty, float>(Estimate, Args, TEXT("Now")) = Now;
+        Instance->ProcessEvent(Estimate, Args.GetStructMemory());
+        return FixtureParam<FFloatProperty, float>(Estimate, Args, TEXT("Seconds"));
+    };
+    Sample(0.18f, 1.0f);
+    const float Seconds = Sample(0.385f, 5.1f);
+    auto* Paint = Instance->FindFunction(TEXT("PaintSeconds"));
+    FStructOnScope PaintArgs(Paint);
+    FixtureParam<FObjectProperty, UObject*>(Paint, PaintArgs, TEXT("Bar")) = Bar;
+    FixtureParam<FObjectProperty, UObject*>(Paint, PaintArgs, TEXT("Hud")) = Fixture.Prompts[1];
+    FixtureParam<FObjectProperty, UObject*>(Paint, PaintArgs, TEXT("Canvas")) = Fixture.Canvas;
+    FixtureParam<FFloatProperty, float>(Paint, PaintArgs, TEXT("Seconds")) = Seconds;
+    Instance->ProcessEvent(Paint, PaintArgs.GetStructMemory());
+    auto* Text = Cast<UTextBlock>(Label->WidgetTree->RootWidget);
+    const auto* Slot = Cast<UCanvasPanelSlot>(Label->Slot);
+    bPassed &= CheckHudFixture(TEXT("guest progress paints one 12.3s label beneath the bar"),
+        Text && Text->GetText().ToString() == TEXT("12.3s") && Label->GetVisibility() == ESlateVisibility::HitTestInvisible &&
+        Slot && Slot->GetPosition().Equals(FVector2D(140.0f, 57.0f), 0.1f));
+    bPassed &= CheckHudFixture(TEXT("compact route replaces the collapsed described prompt"), Render(2) == Fixture.Bars[2]);
+    bPassed &= CheckHudFixture(TEXT("dedicated route remains selectable"), Render(0) == Fixture.Bars[0]);
+    BeginCleanup(Renderer);
     return bPassed;
 }

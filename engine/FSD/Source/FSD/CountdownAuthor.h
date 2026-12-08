@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Commandlets/Commandlet.h"
+#include "Blueprint/UserWidget.h"
 #include "Components/ActorComponent.h"
 #include "Engine/DataAsset.h"
 #include "GameFramework/Character.h"
@@ -15,6 +16,12 @@ class UCountdownAuthorCommandlet : public UCommandlet
 public:
     // Generate, validate, or index the owned runtime assets.
     virtual int32 Main(const FString& Params) override;
+};
+
+UCLASS(Abstract, Blueprintable)
+class UFSDMainHUDWidget : public UUserWidget
+{
+    GENERATED_BODY()
 };
 
 UCLASS(BlueprintType)
@@ -97,16 +104,9 @@ public:
     UFUNCTION(BlueprintPure)
     UUsableComponentBase* GetActiveUsable() const { return FixtureUsable; }
 
-    // Player deposits can advance the context bar without an active usable.
-    UFUNCTION(BlueprintPure)
-    bool GetIsDepositing() { return bFixtureDepositing; }
-
     // Holds the active component used by the editor fixture.
     UPROPERTY()
     UUsableComponentBase* FixtureUsable = nullptr;
-
-    // Reproduce the context widget's separate deposit state in the editor.
-    bool bFixtureDepositing = false;
 };
 
 UCLASS(BlueprintType)
@@ -118,6 +118,14 @@ public:
     // Local pawn stat component used by the stock interaction.
     UPROPERTY(BlueprintReadOnly)
     UPawnStatsComponent* PawnStatsComponent = nullptr;
+
+    // Use the pawn's actual interaction component rather than a class search.
+    UFUNCTION(BlueprintPure)
+    UCharacterUseComponent* GetUseComponent() const { return FixtureUse; }
+
+    // Represents the component associated with the local pawn.
+    UPROPERTY()
+    UCharacterUseComponent* FixtureUse = nullptr;
 
     // A downed pawn can see incoming revive progress on the context bar.
     UFUNCTION(BlueprintPure)

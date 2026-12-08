@@ -118,20 +118,3 @@ UK2Node_FunctionEntry* Function(UBlueprint* Blueprint, const TCHAR* Name)
     check(Entries.Num() == 1);
     return Entries[0];
 }
-
-// Iterate through local widgets with the standard Blueprint macro.
-UK2Node_MacroInstance* ForEach(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Items)
-{
-    auto* Standard = LoadObject<UBlueprint>(nullptr, TEXT("/Engine/EditorBlueprintResources/StandardMacros.StandardMacros"));
-    check(Standard);
-    auto** Macro = Standard->MacroGraphs.FindByPredicate([](const UEdGraph* Candidate) {
-        return Candidate && Candidate->GetFName() == TEXT("ForEachLoop");
-    });
-    check(Macro);
-    auto* Result = Node<UK2Node_MacroInstance>(Graph);
-    Result->SetMacroGraph(*Macro);
-    Result->AllocateDefaultPins();
-    Wire(Exec, Result, TEXT("Exec"));
-    Wire(Items, Result, TEXT("Array"));
-    return Result;
-}
