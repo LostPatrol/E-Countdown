@@ -97,9 +97,16 @@ public:
     UFUNCTION(BlueprintPure)
     UUsableComponentBase* GetActiveUsable() const { return FixtureUsable; }
 
+    // Player deposits can advance the context bar without an active usable.
+    UFUNCTION(BlueprintPure)
+    bool GetIsDepositing() { return bFixtureDepositing; }
+
     // Holds the active component used by the editor fixture.
     UPROPERTY()
     UUsableComponentBase* FixtureUsable = nullptr;
+
+    // Reproduce the context widget's separate deposit state in the editor.
+    bool bFixtureDepositing = false;
 };
 
 UCLASS(BlueprintType)
@@ -111,6 +118,13 @@ public:
     // Local pawn stat component used by the stock interaction.
     UPROPERTY(BlueprintReadOnly)
     UPawnStatsComponent* PawnStatsComponent = nullptr;
+
+    // A downed pawn can see incoming revive progress on the context bar.
+    UFUNCTION(BlueprintPure)
+    bool IsDown() const { return bFixtureDown; }
+
+    // Represents the local player's downed state in the editor.
+    bool bFixtureDown = false;
 };
 
 UCLASS(BlueprintType)

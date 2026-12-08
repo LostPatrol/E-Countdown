@@ -43,11 +43,23 @@ UEdGraphPin* Visibility(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Widget,
     return Then(Set);
 }
 
+// Read UMG visibility while accepting both hit-test-invisible display states.
+UEdGraphPin* WidgetShown(UEdGraph* Graph, UEdGraphPin* Widget)
+{
+    auto* Mode = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetVisibility"), nullptr, Widget));
+    const auto IsNot = [&](ESlateVisibility State) {
+        const FString Value = LexToString(static_cast<uint8>(State));
+        return Math(Graph, TEXT("NotEqual_ByteByte"), Mode, nullptr, *Value);
+    };
+    return Math(Graph, TEXT("BooleanAND"), IsNot(ESlateVisibility::Hidden), IsNot(ESlateVisibility::Collapsed));
+}
+
 // Paint the label using the original bar's geometry, opacity and live theme color.
 void MakePaint(UBlueprint* Blueprint, UClass* LabelClass)
 {
     auto* Entry = Function(Blueprint, TEXT("PaintSeconds"));
     auto* Bar = Input(Entry, TEXT("Bar"), K2::PC_Object, UProgressBar::StaticClass());
+    auto* Hud = Input(Entry, TEXT("Hud"), K2::PC_Object, UUserWidget::StaticClass());
     auto* Seconds = Input(Entry, TEXT("Seconds"), K2::PC_Float);
     auto* Graph = Entry->GetGraph();
     auto* Label = Read(Graph, nullptr, TEXT("Label"));
@@ -76,7 +88,7 @@ void MakePaint(UBlueprint* Blueprint, UClass* LabelClass)
     Wire(Read(Graph, UProgressBar::StaticClass(), TEXT("FillColorAndOpacity"), Bar), Tint, TEXT("InColorAndOpacity"));
     auto* Opacity = Call(Graph, UWidget::StaticClass(), TEXT("SetRenderOpacity"), Then(Tint), Label);
     auto* BarOpacity = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetRenderOpacity"), nullptr, Bar));
-    auto* HudOpacity = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetRenderOpacity"), nullptr, Read(Graph, nullptr, TEXT("StockHud"))));
+    auto* HudOpacity = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetRenderOpacity"), nullptr, Hud));
     Wire(Math(Graph, TEXT("Multiply_FloatFloat"), BarOpacity, HudOpacity), Opacity, TEXT("InOpacity"));
 
     auto* Caption = Read(Graph, LabelClass, TEXT("SecondsText"), Label);
@@ -85,25 +97,137 @@ void MakePaint(UBlueprint* Blueprint, UClass* LabelClass)
     Visibility(Graph, Then(WriteText), Label, TEXT("HitTestInvisible"));
 }
 
-// Find the local player's copy of the standard hold HUD after HUD or pawn replacement.
-void MakeFindHud(UBlueprint* Blueprint, UClass* StockClass)
+// Cache each local stock widget independently so late-created prompts can replace older instances.
+void MakeFindHud(UBlueprint* Blueprint, TArrayView<const HoldBarBinding> Bindings)
 {
     auto* Entry = Function(Blueprint, TEXT("FindHud"));
     auto* Graph = Entry->GetGraph();
     auto* GetPlayer = Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetPlayerController"));
     auto* Player = Out(GetPlayer);
     auto* HasPlayer = Branch(Graph, Then(Entry), Valid(Graph, Player));
-    auto* Find = Call(Graph, UWidgetBlueprintLibrary::StaticClass(), TEXT("GetAllWidgetsOfClass"), Then(HasPlayer));
-    Pin(Find, TEXT("WidgetClass"))->DefaultObject = StockClass;
-    Pin(Find, TEXT("TopLevelOnly"))->DefaultValue = TEXT("false");
-    auto* Loop = ForEach(Graph, Then(Find), Pin(Find, TEXT("FoundWidgets")));
-    auto* Hud = CastTo(Graph, Pin(Loop, TEXT("Array Element")), StockClass);
-    auto* Owner = Out(Call(Graph, UUserWidget::StaticClass(), TEXT("GetOwningPlayer"), nullptr, Hud));
-    auto* Local = Branch(Graph, Pin(Loop, TEXT("LoopBody")), Math(Graph, TEXT("EqualEqual_ObjectObject"), Owner, Player));
-    auto* Visible = Out(Call(Graph, UWidget::StaticClass(), TEXT("IsVisible"), nullptr, Hud));
-    auto* Pick = Math(Graph, TEXT("BooleanOR"), Visible, Math(Graph, TEXT("Not_PreBool"),
-        Valid(Graph, Read(Graph, nullptr, TEXT("StockHud")))));
-    Store(Graph, Then(Branch(Graph, Then(Local), Pick)), TEXT("StockHud"), Hud);
+    auto* Next = Then(HasPlayer);
+    for (const auto& Binding : Bindings)
+    {
+        const auto* Field = Binding.Layout->CacheField;
+        auto* Find = Call(Graph, UWidgetBlueprintLibrary::StaticClass(), TEXT("GetAllWidgetsOfClass"), Store(Graph, Next, Field));
+        Pin(Find, TEXT("WidgetClass"))->DefaultObject = Binding.WidgetClass;
+        Pin(Find, TEXT("TopLevelOnly"))->DefaultValue = TEXT("false");
+        auto* Loop = ForEach(Graph, Then(Find), Pin(Find, TEXT("FoundWidgets")));
+        auto* Hud = CastTo(Graph, Pin(Loop, TEXT("Array Element")), Binding.WidgetClass);
+        auto* Owner = Out(Call(Graph, UUserWidget::StaticClass(), TEXT("GetOwningPlayer"), nullptr, Hud));
+        auto* Local = Branch(Graph, Pin(Loop, TEXT("LoopBody")), Math(Graph, TEXT("EqualEqual_ObjectObject"), Owner, Player));
+        auto* Visible = WidgetShown(Graph, Hud);
+        auto* Pick = Math(Graph, TEXT("BooleanOR"), Visible, Math(Graph, TEXT("Not_PreBool"),
+            Valid(Graph, Read(Graph, nullptr, Field))));
+        Store(Graph, Then(Branch(Graph, Then(Local), Pick)), Field, Hud);
+        Next = Pin(Loop, TEXT("Completed"));
+    }
+}
+
+// Return whether a stock progress bar and its local container chain can be drawn.
+void MakeBarVisibility(UBlueprint* Blueprint)
+{
+    auto* Entry = Function(Blueprint, TEXT("IsBarShown"));
+    auto* Bar = Input(Entry, TEXT("Bar"), K2::PC_Object, UProgressBar::StaticClass());
+    auto* Hud = Input(Entry, TEXT("Hud"), K2::PC_Object, UUserWidget::StaticClass());
+    auto* Graph = Entry->GetGraph();
+    const auto Return = [&](UEdGraphPin* Exec, const TCHAR* Value) {
+        auto* Result = Node<UK2Node_FunctionResult>(Graph);
+        Result->AllocateDefaultPins();
+        auto* Output = Result->CreateUserDefinedPin(TEXT("Shown"), Type(K2::PC_Boolean), EGPD_Input);
+        Output->DefaultValue = Value;
+        Wire(Exec, Result, TEXT("execute"));
+    };
+    auto* HasBar = Branch(Graph, Then(Entry), Valid(Graph, Bar));
+    Return(Pin(HasBar, TEXT("else")), TEXT("false"));
+    auto* HudVisible = WidgetShown(Graph, Hud);
+    auto* Next = Branch(Graph, Then(HasBar), HudVisible);
+    Return(Pin(Next, TEXT("else")), TEXT("false"));
+
+    // The stock bar sits under at most three layout panels inside its own widget.
+    constexpr int32 PanelDepth = 3;
+    auto* Widget = Bar;
+    for (int32 Depth = 0; Depth <= PanelDepth; ++Depth)
+    {
+        Next = Branch(Graph, Then(Next), WidgetShown(Graph, Widget));
+        Return(Pin(Next, TEXT("else")), TEXT("false"));
+        if (Depth == PanelDepth) break;
+        Widget = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetParent"), nullptr, Widget));
+        Next = Branch(Graph, Then(Next), Valid(Graph, Widget));
+        Return(Pin(Next, TEXT("else")), TEXT("true"));
+    }
+    Return(Then(Next), TEXT("true"));
+}
+
+// Pick one visible stock bar. The dedicated hold HUD wins if two widgets report the same action.
+void MakePickBar(UBlueprint* Blueprint, TArrayView<const HoldBarBinding> Bindings)
+{
+    auto* Entry = Function(Blueprint, TEXT("PickHoldBar"));
+    auto* Described = Input(Entry, TEXT("AllowDescribed"), K2::PC_Boolean);
+    auto* Simple = Input(Entry, TEXT("AllowSimple"), K2::PC_Boolean);
+    auto* Graph = Entry->GetGraph();
+    const auto Return = [&](UEdGraphPin* Exec, UEdGraphPin* Bar = nullptr, UEdGraphPin* Hud = nullptr) {
+        auto* Result = Node<UK2Node_FunctionResult>(Graph);
+        Result->AllocateDefaultPins();
+        auto* SelectedBar = Result->CreateUserDefinedPin(TEXT("Bar"), Type(K2::PC_Object, UProgressBar::StaticClass()), EGPD_Input);
+        auto* SelectedHud = Result->CreateUserDefinedPin(TEXT("Hud"), Type(K2::PC_Object, UUserWidget::StaticClass()), EGPD_Input);
+        Wire(Exec, Result, TEXT("execute"));
+        if (Bar) Wire(Bar, SelectedBar);
+        if (Hud) Wire(Hud, SelectedHud);
+    };
+
+    // Sequence inputs let each ineligible or collapsed route fall through naturally.
+    auto* Sequence = Node<UK2Node_ExecutionSequence>(Graph);
+    Sequence->AllocateDefaultPins();
+    Wire(Then(Entry), Sequence, TEXT("execute"));
+    for (int32 Index = 2; Index < Bindings.Num() + 1; ++Index) Sequence->AddInputPin();
+
+    for (int32 Index = 0; Index < Bindings.Num(); ++Index)
+    {
+        const auto& Binding = Bindings[Index];
+        auto* Hud = Read(Graph, nullptr, Binding.Layout->CacheField);
+        auto* Allowed = Valid(Graph, Hud);
+        if (Index != 0)
+            Allowed = Math(Graph, TEXT("BooleanAND"), Allowed, Index == 1 ? Described : Simple);
+        auto* Available = Branch(Graph, Sequence->GetThenPinGivenIndex(Index), Allowed);
+        auto* Bar = Read(Graph, Binding.WidgetClass, Binding.Layout->ProgressField, Hud);
+        auto* VisibilityCheck = Call(Graph, Blueprint->SkeletonGeneratedClass, TEXT("IsBarShown"), Then(Available));
+        Wire(Bar, VisibilityCheck, TEXT("Bar"));
+        Wire(Hud, VisibilityCheck, TEXT("Hud"));
+        auto* Shown = Branch(Graph, Then(VisibilityCheck), Pin(VisibilityCheck, TEXT("Shown")));
+        Return(Then(Shown), Bar, Hud);
+    }
+    Return(Sequence->GetThenPinGivenIndex(Bindings.Num()));
+}
+
+// Read local interaction state and exclude the progress shown when another player revives this pawn.
+void MakeInteractionContext(UBlueprint* Blueprint)
+{
+    auto* Entry = Function(Blueprint, TEXT("GetInteractionContext"));
+    auto* Pawn = Input(Entry, TEXT("Pawn"), K2::PC_Object, APlayerCharacter::StaticClass());
+    auto* Graph = Entry->GetGraph();
+    const auto Return = [&](UEdGraphPin* Exec, bool bCanUse, UEdGraphPin* Active = nullptr, UEdGraphPin* Described = nullptr) {
+        auto* Result = Node<UK2Node_FunctionResult>(Graph);
+        Result->AllocateDefaultPins();
+        auto* Source = Result->CreateUserDefinedPin(TEXT("Active"), Type(K2::PC_Object, UUsableComponentBase::StaticClass()), EGPD_Input);
+        auto* AllowDescribed = Result->CreateUserDefinedPin(TEXT("AllowDescribed"), Type(K2::PC_Boolean), EGPD_Input);
+        auto* AllowSimple = Result->CreateUserDefinedPin(TEXT("AllowSimple"), Type(K2::PC_Boolean), EGPD_Input);
+        AllowSimple->DefaultValue = bCanUse ? TEXT("true") : TEXT("false");
+        Wire(Exec, Result, TEXT("execute"));
+        if (Active) Wire(Active, Source);
+        if (Described) Wire(Described, AllowDescribed);
+    };
+
+    auto* Down = Branch(Graph, Then(Entry), Out(Call(Graph, APlayerCharacter::StaticClass(), TEXT("IsDown"), nullptr, Pawn)));
+    Return(Then(Down), false);
+    auto* Find = Call(Graph, AActor::StaticClass(), TEXT("GetComponentByClass"), nullptr, Pawn);
+    Pin(Find, TEXT("ComponentClass"))->DefaultObject = UCharacterUseComponent::StaticClass();
+    auto* Use = CastTo(Graph, Out(Find), UCharacterUseComponent::StaticClass());
+    auto* HasUse = Branch(Graph, Pin(Down, TEXT("else")), Valid(Graph, Use));
+    Return(Pin(HasUse, TEXT("else")), true);
+    auto* Active = Out(Call(Graph, UCharacterUseComponent::StaticClass(), TEXT("GetActiveUsable"), nullptr, Use));
+    auto* Depositing = Out(Call(Graph, UCharacterUseComponent::StaticClass(), TEXT("GetIsDepositing"), nullptr, Use));
+    Return(Then(HasUse), true, Active, Math(Graph, TEXT("BooleanOR"), Valid(Graph, Active), Depositing));
 }
 
 // Hide the label and discard the rate baseline when the stock interaction ends.
@@ -140,43 +264,37 @@ void MakeCreateLabel(UBlueprint* Blueprint, UClass* LabelClass)
     Pin(Add, TEXT("ZOrder"))->DefaultValue = TEXT("5");
 }
 
-// Sample the stock bar and its active usable. HUD-only routes share the measured progress fallback.
-void MakeRefresh(UBlueprint* Blueprint, UClass* StockClass)
+// Sample the selected local HUD bar using the existing rate and progress calculation.
+void MakeRefresh(UBlueprint* Blueprint)
 {
     auto* Entry = Function(Blueprint, TEXT("RefreshCountdown"));
     auto* Graph = Entry->GetGraph();
     UClass* Members = Blueprint->SkeletonGeneratedClass;
-    auto* Hud = Read(Graph, nullptr, TEXT("StockHud"));
     auto* Label = Read(Graph, nullptr, TEXT("Label"));
     const auto Clear = [&](UEdGraphPin* Exec) { Call(Graph, Members, TEXT("ClearCountdown"), Exec); };
-    auto* HasHud = Branch(Graph, Then(Entry), Valid(Graph, Hud));
-    Clear(Pin(HasHud, TEXT("else")));
-    auto* HudShown = Branch(Graph, Then(HasHud), Out(Call(Graph, UWidget::StaticClass(), TEXT("IsVisible"), nullptr, Hud)));
-    Clear(Pin(HudShown, TEXT("else")));
-
-    auto* Bar = Read(Graph, StockClass, HoldingProgress, Hud);
-    auto* HasBar = Branch(Graph, Then(HudShown), Valid(Graph, Bar));
-    Clear(Pin(HasBar, TEXT("else")));
-    auto* BarShown = Branch(Graph, Then(HasBar), Out(Call(Graph, UWidget::StaticClass(), TEXT("IsVisible"), nullptr, Bar)));
-    Clear(Pin(BarShown, TEXT("else")));
-
-    auto* Player = Out(Call(Graph, UUserWidget::StaticClass(), TEXT("GetOwningPlayer"), nullptr, Hud));
-    auto* HasPlayer = Branch(Graph, Then(BarShown), Valid(Graph, Player));
+    auto* Player = Out(Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetPlayerController")));
+    auto* HasPlayer = Branch(Graph, Then(Entry), Valid(Graph, Player));
     Clear(Pin(HasPlayer, TEXT("else")));
     auto* Pawn = CastTo(Graph, Out(Call(Graph, AController::StaticClass(), TEXT("K2_GetPawn"), nullptr, Player)), APlayerCharacter::StaticClass());
     auto* HasPawn = Branch(Graph, Then(HasPlayer), Valid(Graph, Pawn));
     Clear(Pin(HasPawn, TEXT("else")));
 
-    auto* HasLabel = Branch(Graph, Then(HasPawn), Valid(Graph, Label));
+    auto* Context = Call(Graph, Members, TEXT("GetInteractionContext"), Then(HasPawn));
+    Wire(Pawn, Context, TEXT("Pawn"));
+    auto* Selection = Call(Graph, Members, TEXT("PickHoldBar"), Then(Context));
+    Wire(Pin(Context, TEXT("AllowDescribed")), Selection, TEXT("AllowDescribed"));
+    Wire(Pin(Context, TEXT("AllowSimple")), Selection, TEXT("AllowSimple"));
+    auto* Bar = Pin(Selection, TEXT("Bar"));
+    auto* Hud = Pin(Selection, TEXT("Hud"));
+    auto* HasBar = Branch(Graph, Then(Selection), Valid(Graph, Bar));
+    Clear(Pin(HasBar, TEXT("else")));
+
+    auto* HasLabel = Branch(Graph, Then(HasBar), Valid(Graph, Label));
     auto* Create = Call(Graph, Members, TEXT("CreateLabel"), Pin(HasLabel, TEXT("else")));
     Wire(Player, Create, TEXT("Player"));
 
-    auto* Find = Call(Graph, AActor::StaticClass(), TEXT("GetComponentByClass"), nullptr, Pawn);
-    Pin(Find, TEXT("ComponentClass"))->DefaultObject = UCharacterUseComponent::StaticClass();
-    auto* Use = CastTo(Graph, Out(Find), UCharacterUseComponent::StaticClass());
-    auto* HasUse = Branch(Graph, Then(HasLabel), Valid(Graph, Use));
-    auto* Active = Out(Call(Graph, UCharacterUseComponent::StaticClass(), TEXT("GetActiveUsable"), nullptr, Use));
-    auto* HasTarget = Branch(Graph, Then(HasUse), Valid(Graph, Active));
+    auto* Active = Pin(Context, TEXT("Active"));
+    auto* HasTarget = Branch(Graph, Then(HasLabel), Valid(Graph, Active));
 
     const auto Update = [&](UEdGraphPin* Exec, UEdGraphPin* Target, UEdGraphPin* Rate, UEdGraphPin* Progress) {
         auto* Estimate = Call(Graph, Members, TEXT("UpdateEstimate"), Exec);
@@ -186,6 +304,7 @@ void MakeRefresh(UBlueprint* Blueprint, UClass* StockClass)
         if (Rate) Wire(Rate, Estimate, TEXT("Nominal"));
         auto* Paint = Call(Graph, Members, TEXT("PaintSeconds"), Then(Estimate));
         Wire(Bar, Paint, TEXT("Bar"));
+        Wire(Hud, Paint, TEXT("Hud"));
         Wire(Pin(Estimate, TEXT("Seconds")), Paint, TEXT("Seconds"));
     };
 
@@ -199,7 +318,6 @@ void MakeRefresh(UBlueprint* Blueprint, UClass* StockClass)
 
     auto* Percent = Read(Graph, UProgressBar::StaticClass(), TEXT("Percent"), Bar);
     Update(Pin(HasTarget, TEXT("else")), Hud, nullptr, Percent);
-    Update(Pin(HasUse, TEXT("else")), Hud, nullptr, Percent);
 }
 
 // Start a local timer on the loader instance, with no replicated actors or components.
@@ -216,10 +334,11 @@ UEdGraphPin* StartTimer(UEdGraph* Graph, UEdGraphPin* Exec, const TCHAR* Functio
 }
 
 // Generate the only stateful runtime class and bind it to the loader lifecycle.
-UClass* MakeController(UClass* StockClass, UClass* LabelClass)
+UClass* MakeController(TArrayView<const HoldBarBinding> Bindings, UClass* LabelClass)
 {
     auto* Blueprint = Make(CavePath, AActor::StaticClass());
-    Member(Blueprint, TEXT("StockHud"), K2::PC_Object, StockClass);
+    for (const auto& Binding : Bindings)
+        Member(Blueprint, Binding.Layout->CacheField, K2::PC_Object, Binding.WidgetClass);
     Member(Blueprint, TEXT("Label"), K2::PC_Object, LabelClass);
     Member(Blueprint, TEXT("SampleSource"), K2::PC_Object, UObject::StaticClass());
     for (auto* Field : {TEXT("SampleClock"), TEXT("SampleProgress"), TEXT("SampleInterval"),
@@ -230,13 +349,16 @@ UClass* MakeController(UClass* StockClass, UClass* LabelClass)
     MakeNominalRate(Blueprint);
     MakeProgress(Blueprint);
     MakePaint(Blueprint, LabelClass);
-    MakeFindHud(Blueprint, StockClass);
+    MakeFindHud(Blueprint, Bindings);
+    MakeBarVisibility(Blueprint);
+    MakeInteractionContext(Blueprint);
     MakeClear(Blueprint);
     MakeCreateLabel(Blueprint, LabelClass);
     Compile(Blueprint);
+    MakePickBar(Blueprint, Bindings);
     MakeEstimate(Blueprint);
     Compile(Blueprint);
-    MakeRefresh(Blueprint, StockClass);
+    MakeRefresh(Blueprint);
 
     auto* Events = FBlueprintEditorUtils::FindEventGraph(Blueprint);
     const auto Event = [&](const TCHAR* Name) {

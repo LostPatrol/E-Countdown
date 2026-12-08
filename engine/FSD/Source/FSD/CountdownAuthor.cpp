@@ -8,7 +8,9 @@
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Blueprint/WidgetTree.h"
+#include "Components/PanelWidget.h"
 #include "Components/ProgressBar.h"
+#include "Components/SizeBox.h"
 #include "Components/TextBlock.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/DataAsset.h"
@@ -19,6 +21,7 @@
 #include "K2Node_CallFunction.h"
 #include "K2Node_DynamicCast.h"
 #include "K2Node_Event.h"
+#include "K2Node_ExecutionSequence.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_IfThenElse.h"
@@ -53,9 +56,27 @@ namespace
 constexpr TCHAR CavePath[] = TEXT("/Game/ECountdown/InitCave");
 constexpr TCHAR RigPath[] = TEXT("/Game/ECountdown/InitSpacerig");
 constexpr TCHAR LabelPath[] = TEXT("/Game/ECountdown/WBP_Countdown");
-// The game's reusable hold-action widget supplies the actual bar, independent of the action type.
-constexpr TCHAR StockHudPath[] = TEXT("/Game/UI/MainOnscreenHUD/HUD_ActionHoldProgress");
-constexpr TCHAR HoldingProgress[] = TEXT("HoldingProgress");
+// These stock widget classes each own a Blueprint-visible progress bar.
+struct HoldBarLayout
+{
+    const TCHAR* PackagePath;
+    const TCHAR* ProgressField;
+    const TCHAR* CacheField;
+};
+
+// Preserve the dedicated hold indicator and support both stock interaction prompts.
+constexpr HoldBarLayout HoldBarLayouts[] = {
+    {TEXT("/Game/UI/MainOnscreenHUD/HUD_ActionHoldProgress"), TEXT("HoldingProgress"), TEXT("HoldHud")},
+    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_WithDescription"), TEXT("Use_Progress"), TEXT("DescribedHud")},
+    {TEXT("/Game/UI/OnScreenIndicators/OnScreenIndicator_UsableItem_Simple"), TEXT("ProgressBar_1"), TEXT("SimpleHud")}
+};
+
+// Pair the stock field names with their editor-only reflected declaration.
+struct HoldBarBinding
+{
+    const HoldBarLayout* Layout;
+    UClass* WidgetClass;
+};
 // Sample the HUD several times per displayed tenth and look for rebuilt HUDs separately.
 constexpr TCHAR PollSeconds[] = TEXT("0.0333333");
 constexpr TCHAR HudSearchSeconds[] = TEXT("0.25");
@@ -163,11 +184,11 @@ UK2Node_CallFunction* Split(UEdGraph* Graph, UEdGraphPin* Value)
     return Break;
 }
 
-// Define the editor substitute for the stock widget import and its variable.
-UClass* MakeStockHud()
+// Define the editor substitute for each stock progress-bar import.
+UClass* MakeStockHud(const HoldBarLayout& Layout)
 {
-    auto* BP = Make(StockHudPath, UUserWidget::StaticClass());
-    Member(BP, HoldingProgress, K2::PC_Object, UProgressBar::StaticClass());
+    auto* BP = Make(Layout.PackagePath, UUserWidget::StaticClass());
+    Member(BP, Layout.ProgressField, K2::PC_Object, UProgressBar::StaticClass());
     Compile(BP, true);
     return BP->GeneratedClass;
 }
@@ -233,11 +254,13 @@ int32 UCountdownAuthorCommandlet::Main(const FString& Params)
         return RenderPreview(OutputPath) ? 0 : 1;
     if (FParse::Value(*Params, TEXT("RegistryInput="), InputPath) && FParse::Value(*Params, TEXT("RegistryOutput="), OutputPath))
         return WriteRegistry(InputPath, OutputPath) ? 0 : 1;
-    auto* Stock = MakeStockHud();
+    TArray<HoldBarBinding> Stock;
+    for (const auto& Layout : HoldBarLayouts)
+        Stock.Add({&Layout, MakeStockHud(Layout)});
     auto* Label = MakeLabel();
     auto* Controller = MakeController(Stock, Label);
     Compile(Make(RigPath, Controller), true);
-    if (!VerifyCountdown(Controller)) return 1;
+    if (!VerifyCountdown(Controller) || !VerifyHoldBars(Controller, Stock)) return 1;
     UE_LOG(LogTemp, Display, TEXT("E_COUNTDOWN_GENERATED"));
     return 0;
 }
