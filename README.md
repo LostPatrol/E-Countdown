@@ -7,7 +7,7 @@ The Windows Pak runs on the local client. It follows the dedicated hold bar and 
 
 ## Install
 
-Import the ZIP with a DRG Pak loader that supports Blueprint `InitCave` and `InitSpacerig` actors, such as MINT. Each player who wants the label installs their own copy. The [v1.0.0 release](https://github.com/LostPatrol/E-Countdown/releases/tag/v1.0.0) supports the dedicated hold bar. Build this checkout for support for both interaction prompts.
+Download the ZIP from [GitHub Releases](https://github.com/LostPatrol/E-Countdown/releases) and import it with a DRG Pak loader that supports Blueprint `InitCave` and `InitSpacerig` actors, such as MINT. Each player who wants the label installs their own copy.
 
 ## Build
 
