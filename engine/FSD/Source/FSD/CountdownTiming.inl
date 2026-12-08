@@ -8,6 +8,8 @@ constexpr TCHAR ProgressEpsilon[] = TEXT("0.00001");
 constexpr TCHAR MinimumSampleLifetime[] = TEXT("0.65");
 // Give recent observations more weight while smoothing quantized client updates.
 constexpr TCHAR ObservationWeight[] = TEXT("0.65");
+// Require adjacent startup rates to agree within a quarter of the faster rate.
+constexpr TCHAR StableRateTolerance[] = TEXT("0.25");
 
 // Combine the object-specific use stat with the replicated number of contributors.
 void MakeNominalRate(UBlueprint* Blueprint)
@@ -80,6 +82,7 @@ void MakeReadEstimate(UBlueprint* Blueprint)
     auto* Graph = Entry->GetGraph();
     auto* Known = Math(Graph, TEXT("Greater_FloatFloat"), Nominal, nullptr, ProgressEpsilon);
     auto* Observed = Read(Graph, nullptr, TEXT("ObservedRate"));
+    auto* HasObservation = Math(Graph, TEXT("Greater_FloatFloat"), Observed, nullptr, ProgressEpsilon);
     auto* Rate = Choose(Graph, Known, Math(Graph, TEXT("Multiply_FloatFloat"), Nominal,
         Read(Graph, nullptr, TEXT("Calibration"))), Observed);
     auto* Age = Math(Graph, TEXT("Subtract_FloatFloat"), Now, Read(Graph, nullptr, TEXT("SampleClock")));
@@ -94,7 +97,7 @@ void MakeReadEstimate(UBlueprint* Blueprint)
 
     auto* Prediction = Math(Graph, TEXT("Add_FloatFloat"), Read(Graph, nullptr, TEXT("SampleProgress")),
         Math(Graph, TEXT("Multiply_FloatFloat"), Math(Graph, TEXT("FMin"), Age, Interval), Rate));
-    auto* EffectiveProgress = Math(Graph, TEXT("FMax"), Progress, Prediction);
+    auto* EffectiveProgress = Choose(Graph, HasObservation, Math(Graph, TEXT("FMax"), Progress, Prediction), Progress);
     auto* OneMinus = Call(Graph, KMath::StaticClass(), TEXT("Subtract_FloatFloat"));
     Pin(OneMinus, TEXT("A"))->DefaultValue = TEXT("1.0");
     Wire(EffectiveProgress, OneMinus, TEXT("B"));
@@ -133,46 +136,61 @@ void MakeEstimate(UBlueprint* Blueprint)
         ReturnFloat(Graph, Then(Readout), TEXT("Seconds"), Pin(Readout, TEXT("Seconds")));
     };
 
-    auto* Restart = Branch(Graph, Then(Entry), NewSource);
-    auto* Reset = Store(Graph, Then(Restart), TEXT("SampleSource"), Source);
-    Reset = Store(Graph, Reset, TEXT("ObservedRate"), nullptr, TEXT("0.0"));
-    Reset = Store(Graph, Reset, TEXT("Calibration"), nullptr, TEXT("1.0"));
-    Reset = Store(Graph, Reset, TEXT("SampleInterval"), nullptr, SampleWindow);
-    Finish(Rebase(Reset));
-
-    // Rebase on replicated roster or perk changes without mixing two speeds in one sample.
+    // Use a changed game rate immediately and discard samples taken at the previous speed.
     auto* SameRate = Call(Graph, KMath::StaticClass(), TEXT("NearlyEqual_FloatFloat"));
     Wire(Nominal, SameRate, TEXT("A"));
     Wire(Read(Graph, nullptr, TEXT("LastNominal")), SameRate, TEXT("B"));
     Pin(SameRate, TEXT("ErrorTolerance"))->DefaultValue = ProgressEpsilon;
     auto* Fell = Math(Graph, TEXT("Less_FloatFloat"), Delta, nullptr, TEXT("-0.00001"));
-    auto* Rebased = Branch(Graph, Pin(Restart, TEXT("else")), Math(Graph, TEXT("BooleanOR"), Fell,
-        Math(Graph, TEXT("Not_PreBool"), Out(SameRate))));
-    Finish(Rebase(Then(Rebased)));
+    auto* Restart = Branch(Graph, Then(Entry), Math(Graph, TEXT("BooleanOR"), NewSource,
+        Math(Graph, TEXT("BooleanOR"), Fell, Math(Graph, TEXT("Not_PreBool"), Out(SameRate)))));
+    auto* Reset = Store(Graph, Then(Restart), TEXT("SampleSource"), Source);
+    Reset = Store(Graph, Reset, TEXT("ObservedRate"), nullptr, TEXT("0.0"));
+    Reset = Store(Graph, Reset, TEXT("LastSampleRate"), nullptr, TEXT("0.0"));
+    Reset = Store(Graph, Reset, TEXT("Calibration"), nullptr, TEXT("1.0"));
+    Reset = Store(Graph, Reset, TEXT("SampleInterval"), nullptr, SampleWindow);
+    Finish(Rebase(Reset));
 
     auto* Advancing = Math(Graph, TEXT("Greater_FloatFloat"), Delta, nullptr, ProgressEpsilon);
     auto* WindowReady = Math(Graph, TEXT("GreaterEqual_FloatFloat"), Age, nullptr, SampleWindow);
-    auto* TakeSample = Branch(Graph, Pin(Rebased, TEXT("else")), Math(Graph, TEXT("BooleanAND"), Advancing, WindowReady));
+    auto* TakeSample = Branch(Graph, Pin(Restart, TEXT("else")), Math(Graph, TEXT("BooleanAND"), Advancing, WindowReady));
     Finish(Pin(TakeSample, TEXT("else")));
 
     auto* NewRate = Math(Graph, TEXT("Divide_FloatFloat"), Delta, Age);
+    auto* LastSample = Read(Graph, nullptr, TEXT("LastSampleRate"));
+    auto* Agreement = Call(Graph, KMath::StaticClass(), TEXT("NearlyEqual_FloatFloat"));
+    Wire(NewRate, Agreement, TEXT("A"));
+    Wire(LastSample, Agreement, TEXT("B"));
+    Wire(Math(Graph, TEXT("Multiply_FloatFloat"), Math(Graph, TEXT("FMax"), NewRate, LastSample),
+        nullptr, StableRateTolerance), Agreement, TEXT("ErrorTolerance"));
+    auto* Stable = Out(Agreement);
+    auto* PairedRate = Math(Graph, TEXT("Multiply_FloatFloat"), Math(Graph, TEXT("Add_FloatFloat"), LastSample, NewRate),
+        nullptr, TEXT("0.5"));
+
+    // Start with a confirmed pair, then follow new measurements without another startup delay.
     auto* OldRate = Read(Graph, nullptr, TEXT("ObservedRate"));
     auto* Blend = Call(Graph, KMath::StaticClass(), TEXT("Lerp"));
     Wire(OldRate, Blend, TEXT("A"));
     Wire(NewRate, Blend, TEXT("B"));
     Pin(Blend, TEXT("Alpha"))->DefaultValue = ObservationWeight;
-    auto* First = Math(Graph, TEXT("LessEqual_FloatFloat"), OldRate, nullptr, ProgressEpsilon);
-    auto* Smoothed = Choose(Graph, First, NewRate, Out(Blend));
-    auto* Next = Store(Graph, Then(TakeSample), TEXT("ObservedRate"), Smoothed);
+    auto* HasEstimate = Math(Graph, TEXT("Greater_FloatFloat"), OldRate, nullptr, ProgressEpsilon);
+    auto* Ready = Math(Graph, TEXT("BooleanOR"), HasEstimate, Stable);
+    auto* Smoothed = Choose(Graph, HasEstimate, Out(Blend), PairedRate);
+    auto* Next = Store(Graph, Then(TakeSample), TEXT("ObservedRate"), Choose(Graph, Ready, Smoothed));
     Next = Store(Graph, Next, TEXT("SampleInterval"), Age);
 
     // Correct the input-speed model against real progress while keeping live speed changes responsive.
-    auto* Known = Branch(Graph, Next, Math(Graph, TEXT("Greater_FloatFloat"), Nominal, nullptr, ProgressEpsilon));
-    auto* MeasuredFactor = Math(Graph, TEXT("Divide_FloatFloat"), NewRate, Nominal);
+    auto* Known = Math(Graph, TEXT("Greater_FloatFloat"), Nominal, nullptr, ProgressEpsilon);
+    auto* CanCalibrate = Branch(Graph, Next, Math(Graph, TEXT("BooleanAND"), Known, Stable));
+    auto* MeasuredFactor = Math(Graph, TEXT("Divide_FloatFloat"), PairedRate, Nominal);
     auto* Calibrate = Call(Graph, KMath::StaticClass(), TEXT("Lerp"));
     Wire(Read(Graph, nullptr, TEXT("Calibration")), Calibrate, TEXT("A"));
     Wire(MeasuredFactor, Calibrate, TEXT("B"));
     Pin(Calibrate, TEXT("Alpha"))->DefaultValue = ObservationWeight;
-    Finish(Rebase(Store(Graph, Then(Known), TEXT("Calibration"), Out(Calibrate))));
-    Finish(Rebase(Pin(Known, TEXT("else"))));
+    // Preserve the previous measurement until the estimate and calibration have consumed it.
+    const auto FinishSample = [&](UEdGraphPin* Exec) {
+        Finish(Rebase(Store(Graph, Exec, TEXT("LastSampleRate"), NewRate)));
+    };
+    FinishSample(Store(Graph, Then(CanCalibrate), TEXT("Calibration"), Out(Calibrate)));
+    FinishSample(Pin(CanCalibrate, TEXT("else")));
 }

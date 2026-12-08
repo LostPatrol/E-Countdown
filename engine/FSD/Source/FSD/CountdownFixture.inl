@@ -16,7 +16,7 @@ Value& FixtureParam(UFunction* Function, FStructOnScope& Args, const TCHAR* Name
     return *FixtureField<Property>(Function, Name)->template ContainerPtrToValuePtr<Value>(Args.GetStructMemory());
 }
 
-// Verify perk and participant changes, pulse interpolation, and fresh-session resets.
+// Verify startup confidence, live speed changes, and interpolation between pulses.
 bool VerifyCountdown(UClass* Controller)
 {
     auto* Actor = Controller->GetDefaultObject();
@@ -56,21 +56,26 @@ bool VerifyCountdown(UClass* Controller)
     };
 
     bool bPassed = Matches(TEXT("starting estimate"), Estimate(Single, 0.18f, 10.0f, Nominal()), 12.3f);
-    bPassed &= Matches(TEXT("advancing"), Estimate(Single, 0.20f, 10.3f, Nominal()), 12.0f);
+    bPassed &= Matches(TEXT("nominal survives first slow sample"), Estimate(Single, 0.181f, 10.15f, Nominal()), 12.285f);
+    bPassed &= Matches(TEXT("nominal survives disagreeing samples"), Estimate(Single, 0.19f, 10.30f, Nominal()), 12.15f);
+    bPassed &= Matches(TEXT("stable samples calibrate the nominal rate"), Estimate(Single, 0.20f, 10.45f, Nominal()), 12.4031f);
     Single->userCount = 2;
-    bPassed &= Matches(TEXT("join at same progress"), Estimate(Single, 0.20f, 10.31f, Nominal()), 8.0f);
+    bPassed &= Matches(TEXT("join resets calibration at same progress"), Estimate(Single, 0.20f, 10.46f, Nominal()), 8.0f);
     Stats->FixtureSpeed = 1.25f;
-    bPassed &= Matches(TEXT("perk at same progress"), Estimate(Single, 0.20f, 10.32f, Nominal()), 6.4f);
+    bPassed &= Matches(TEXT("perk at same progress"), Estimate(Single, 0.20f, 10.47f, Nominal()), 6.4f);
     Single->userCount = 1;
-    bPassed &= Matches(TEXT("leave at same progress"), Estimate(Single, 0.20f, 10.33f, Nominal()), 9.6f);
-    bPassed &= Matches(TEXT("completed"), Estimate(Single, 1.0f, 10.34f, Nominal()), 0.0f);
+    bPassed &= Matches(TEXT("leave at same progress"), Estimate(Single, 0.20f, 10.48f, Nominal()), 9.6f);
+    bPassed &= Matches(TEXT("completed"), Estimate(Single, 1.0f, 10.49f, Nominal()), 0.0f);
 
     // An action with no explicit duration still follows its observed progress.
     auto* Generic = NewObject<UContinuousUsableComponent>();
     bPassed &= Matches(TEXT("waiting for first pulse"), Estimate(Generic, 0.20f, 20.0f, 0.0f), -1.0f);
-    bPassed &= Matches(TEXT("sampled pulse"), Estimate(Generic, 0.30f, 20.5f, 0.0f), 3.5f);
-    bPassed &= Matches(TEXT("between pulses"), Estimate(Generic, 0.30f, 20.75f, 0.0f), 3.25f);
-    bPassed &= Matches(TEXT("stale progress"), Estimate(Generic, 0.30f, 21.6f, 0.0f), -1.0f);
+    bPassed &= Matches(TEXT("one sample stays hidden"), Estimate(Generic, 0.21f, 20.5f, 0.0f), -1.0f);
+    bPassed &= Matches(TEXT("disagreeing samples stay hidden"), Estimate(Generic, 0.31f, 21.0f, 0.0f), -1.0f);
+    bPassed &= Matches(TEXT("consistent samples show a countdown"), Estimate(Generic, 0.41f, 21.5f, 0.0f), 2.95f);
+    bPassed &= Matches(TEXT("between pulses"), Estimate(Generic, 0.41f, 21.75f, 0.0f), 2.70f);
+    bPassed &= Matches(TEXT("observed acceleration updates the visible countdown"), Estimate(Generic, 0.61f, 22.0f, 0.0f), 1.1818f);
+    bPassed &= Matches(TEXT("stale progress"), Estimate(Generic, 0.61f, 23.1f, 0.0f), -1.0f);
     Pawn->PawnStatsComponent = nullptr;
     return bPassed;
 }
@@ -266,6 +271,7 @@ bool VerifyHudRendering(UClass* Controller, TArrayView<const HoldBarBinding> Bar
         return FixtureParam<FFloatProperty, float>(Estimate, Args, TEXT("Seconds"));
     };
     Sample(0.18f, 1.0f);
+    bPassed &= CheckHudFixture(TEXT("one guest progress sample does not start a countdown"), Sample(0.28f, 3.0f) < 0.0f);
     const float Seconds = Sample(0.385f, 5.1f);
     auto* Paint = Instance->FindFunction(TEXT("PaintSeconds"));
     FStructOnScope PaintArgs(Paint);

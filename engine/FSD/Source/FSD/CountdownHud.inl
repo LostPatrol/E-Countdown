@@ -405,7 +405,7 @@ UClass* MakeController(TArrayView<const HoldBarBinding> Bars, TArrayView<const S
     Member(Blueprint, TEXT("Label"), K2::PC_Object, LabelClass);
     Member(Blueprint, TEXT("SampleSource"), K2::PC_Object, UObject::StaticClass());
     for (auto* Field : {TEXT("SampleClock"), TEXT("SampleProgress"), TEXT("SampleInterval"),
-        TEXT("ObservedRate"), TEXT("LastNominal"), TEXT("Calibration")})
+        TEXT("ObservedRate"), TEXT("LastSampleRate"), TEXT("LastNominal"), TEXT("Calibration")})
         Member(Blueprint, Field, K2::PC_Float);
 
     MakeReadEstimate(Blueprint);
