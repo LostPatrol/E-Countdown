@@ -1,0 +1,6 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "4.27",
+    "Description": "Editor-only Blueprint authoring project for E-Countdown.",
+    "Modules": [{ "Name": "FSD", "Type": "Runtime", "LoadingPhase": "Default" }]
+}
