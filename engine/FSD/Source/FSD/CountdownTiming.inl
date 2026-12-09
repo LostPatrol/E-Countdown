@@ -10,6 +10,16 @@ constexpr TCHAR MinimumSampleLifetime[] = TEXT("0.65");
 constexpr TCHAR ObservationWeight[] = TEXT("0.65");
 // Require adjacent startup rates to agree within a quarter of the faster rate.
 constexpr TCHAR StableRateTolerance[] = TEXT("0.25");
+// A delayed update must not create an equally long extrapolation window.
+constexpr TCHAR MaximumExtrapolation[] = TEXT("0.5");
+// Allow an upward correction only after two progress samples exceed this error.
+constexpr TCHAR ConfirmedIncreaseSeconds[] = TEXT("0.3");
+// Small downward corrections track near real time. Larger ones converge faster.
+constexpr TCHAR DisplayCatchupGain[] = TEXT("5.0");
+constexpr TCHAR MaximumDisplaySpeed[] = TEXT("3.0"); // Displayed seconds per game second.
+// Detect a new hold or repair segment that starts between HUD refreshes.
+constexpr TCHAR RestartProgress[] = TEXT("0.02");
+constexpr TCHAR MinimumRestartBaseline[] = TEXT("0.1");
 
 // Combine the object-specific use stat with the replicated number of contributors.
 void MakeNominalRate(UBlueprint* Blueprint)
@@ -95,8 +105,9 @@ void MakeReadEstimate(UBlueprint* Blueprint)
         Math(Graph, TEXT("BooleanOR"), Known, Fresh)));
     ReturnFloat(Graph, Pin(CanShow, TEXT("else")), TEXT("Seconds"), nullptr, TEXT("-1.0"));
 
+    auto* Horizon = Math(Graph, TEXT("FMin"), Interval, nullptr, MaximumExtrapolation);
     auto* Prediction = Math(Graph, TEXT("Add_FloatFloat"), Read(Graph, nullptr, TEXT("SampleProgress")),
-        Math(Graph, TEXT("Multiply_FloatFloat"), Math(Graph, TEXT("FMin"), Age, Interval), Rate));
+        Math(Graph, TEXT("Multiply_FloatFloat"), Math(Graph, TEXT("FMin"), Age, Horizon), Rate));
     auto* EffectiveProgress = Choose(Graph, HasObservation, Math(Graph, TEXT("FMax"), Progress, Prediction), Progress);
     auto* OneMinus = Call(Graph, KMath::StaticClass(), TEXT("Subtract_FloatFloat"));
     Pin(OneMinus, TEXT("A"))->DefaultValue = TEXT("1.0");
@@ -105,6 +116,49 @@ void MakeReadEstimate(UBlueprint* Blueprint)
     auto* Active = Math(Graph, TEXT("Less_FloatFloat"), Progress, nullptr, TEXT("1.0"));
     ReturnFloat(Graph, Then(CanShow), TEXT("Seconds"), Choose(Graph, Active,
         Math(Graph, TEXT("FMax"), Seconds, nullptr, TEXT("0.1"))));
+}
+
+// Reconcile the display independently from the progress estimator and round only in the HUD.
+void MakeDisplayEstimate(UBlueprint* Blueprint)
+{
+    auto* Entry = Function(Blueprint, TEXT("StabilizeEstimate"));
+    auto* Seconds = Input(Entry, TEXT("Seconds"), K2::PC_Float);
+    auto* Now = Input(Entry, TEXT("Now"), K2::PC_Float);
+    auto* Restart = Input(Entry, TEXT("Restart"), K2::PC_Boolean);
+    auto* NewSample = Input(Entry, TEXT("NewSample"), K2::PC_Boolean);
+    auto* Graph = Entry->GetGraph();
+    auto* Displayed = Read(Graph, nullptr, TEXT("DisplayedSeconds"));
+    auto* Pending = Read(Graph, nullptr, TEXT("PendingIncrease"));
+    auto* Gap = Math(Graph, TEXT("Subtract_FloatFloat"), Displayed, Seconds);
+    auto* Increase = Math(Graph, TEXT("GreaterEqual_FloatFloat"),
+        Math(Graph, TEXT("Subtract_FloatFloat"), Seconds, Displayed), nullptr, ConfirmedIncreaseSeconds);
+    auto* NewIncrease = Math(Graph, TEXT("BooleanAND"), NewSample, Increase);
+    auto* Confirmed = Math(Graph, TEXT("BooleanAND"), NewIncrease, Pending);
+    auto* StartsOrEnds = Math(Graph, TEXT("BooleanOR"),
+        Math(Graph, TEXT("LessEqual_FloatFloat"), Displayed, nullptr, TEXT("0.0")),
+        Math(Graph, TEXT("LessEqual_FloatFloat"), Seconds, nullptr, TEXT("0.0")));
+    auto* Snap = Branch(Graph, Then(Entry), Math(Graph, TEXT("BooleanOR"), StartsOrEnds,
+        Math(Graph, TEXT("BooleanOR"), Restart, Confirmed)));
+
+    const auto Save = [&](UEdGraphPin* Exec, UEdGraphPin* VisibleSeconds) {
+        Exec = Store(Graph, Exec, TEXT("DisplayedSeconds"), VisibleSeconds);
+        Exec = Store(Graph, Exec, TEXT("DisplayClock"), Now);
+        ReturnFloat(Graph, Exec, TEXT("Display"), Displayed);
+    };
+    Save(Store(Graph, Then(Snap), TEXT("PendingIncrease"), nullptr, TEXT("false")), Seconds);
+
+    // Each qualifying measurement counts once, regardless of how many times the HUD polls it.
+    auto* KeepPending = Math(Graph, TEXT("BooleanAND"), Pending, Math(Graph, TEXT("Not_PreBool"), NewSample));
+    auto* Next = Store(Graph, Pin(Snap, TEXT("else")), TEXT("PendingIncrease"),
+        Math(Graph, TEXT("BooleanOR"), NewIncrease, KeepPending));
+    auto* TimeStep = Math(Graph, TEXT("FMax"), Math(Graph, TEXT("Subtract_FloatFloat"), Now,
+        Read(Graph, nullptr, TEXT("DisplayClock"))), nullptr, TEXT("0.0"));
+    auto* Ahead = Math(Graph, TEXT("FMax"), Gap, nullptr, TEXT("0.0"));
+    auto* Speed = Math(Graph, TEXT("FMin"), Math(Graph, TEXT("Add_FloatFloat"),
+        Math(Graph, TEXT("Multiply_FloatFloat"), Ahead, nullptr, DisplayCatchupGain), nullptr, TEXT("1.0")),
+        nullptr, MaximumDisplaySpeed);
+    auto* Advance = Math(Graph, TEXT("FMin"), Ahead, Math(Graph, TEXT("Multiply_FloatFloat"), TimeStep, Speed));
+    Save(Next, Math(Graph, TEXT("Subtract_FloatFloat"), Displayed, Advance));
 }
 
 // Run the estimator after a session reset, a rate change, or the next progress sample.
@@ -128,12 +182,17 @@ void MakeEstimate(UBlueprint* Blueprint)
         Exec = Store(Graph, Exec, TEXT("LastNominal"), Nominal);
         return Store(Graph, Exec, TEXT("SampleClock"), Now);
     };
-    const auto Finish = [&](UEdGraphPin* Exec) {
+    const auto Finish = [&](UEdGraphPin* Exec, bool bRestart = false, bool bNewSample = false) {
         auto* Readout = Call(Graph, Blueprint->SkeletonGeneratedClass, TEXT("ReadEstimate"), Exec);
         Wire(Progress, Readout, TEXT("Progress"));
         Wire(Now, Readout, TEXT("Now"));
         Wire(Nominal, Readout, TEXT("Nominal"));
-        ReturnFloat(Graph, Then(Readout), TEXT("Seconds"), Pin(Readout, TEXT("Seconds")));
+        auto* Display = Call(Graph, Blueprint->SkeletonGeneratedClass, TEXT("StabilizeEstimate"), Then(Readout));
+        Wire(Pin(Readout, TEXT("Seconds")), Display, TEXT("Seconds"));
+        Wire(Now, Display, TEXT("Now"));
+        Pin(Display, TEXT("Restart"))->DefaultValue = bRestart ? TEXT("true") : TEXT("false");
+        Pin(Display, TEXT("NewSample"))->DefaultValue = bNewSample ? TEXT("true") : TEXT("false");
+        ReturnFloat(Graph, Then(Display), TEXT("Seconds"), Pin(Display, TEXT("Display")));
     };
 
     // Use a changed game rate immediately and discard samples taken at the previous speed.
@@ -142,18 +201,26 @@ void MakeEstimate(UBlueprint* Blueprint)
     Wire(Read(Graph, nullptr, TEXT("LastNominal")), SameRate, TEXT("B"));
     Pin(SameRate, TEXT("ErrorTolerance"))->DefaultValue = ProgressEpsilon;
     auto* Fell = Math(Graph, TEXT("Less_FloatFloat"), Delta, nullptr, TEXT("-0.00001"));
+    auto* AtStart = Math(Graph, TEXT("LessEqual_FloatFloat"), Progress, nullptr, RestartProgress);
+    auto* HadProgress = Math(Graph, TEXT("GreaterEqual_FloatFloat"), Read(Graph, nullptr, TEXT("SampleProgress")),
+        nullptr, MinimumRestartBaseline);
+    auto* StartedAgain = Math(Graph, TEXT("BooleanAND"), AtStart, HadProgress);
     auto* Restart = Branch(Graph, Then(Entry), Math(Graph, TEXT("BooleanOR"), NewSource,
-        Math(Graph, TEXT("BooleanOR"), Fell, Math(Graph, TEXT("Not_PreBool"), Out(SameRate)))));
+        Math(Graph, TEXT("BooleanOR"), StartedAgain, Math(Graph, TEXT("Not_PreBool"), Out(SameRate)))));
     auto* Reset = Store(Graph, Then(Restart), TEXT("SampleSource"), Source);
     Reset = Store(Graph, Reset, TEXT("ObservedRate"), nullptr, TEXT("0.0"));
     Reset = Store(Graph, Reset, TEXT("LastSampleRate"), nullptr, TEXT("0.0"));
     Reset = Store(Graph, Reset, TEXT("Calibration"), nullptr, TEXT("1.0"));
     Reset = Store(Graph, Reset, TEXT("SampleInterval"), nullptr, SampleWindow);
-    Finish(Rebase(Reset));
+    Finish(Rebase(Reset), true);
+
+    // A small progress rollback corrects the sample baseline without restarting the readout.
+    auto* Regressed = Branch(Graph, Pin(Restart, TEXT("else")), Fell);
+    Finish(Rebase(Then(Regressed)));
 
     auto* Advancing = Math(Graph, TEXT("Greater_FloatFloat"), Delta, nullptr, ProgressEpsilon);
     auto* WindowReady = Math(Graph, TEXT("GreaterEqual_FloatFloat"), Age, nullptr, SampleWindow);
-    auto* TakeSample = Branch(Graph, Pin(Restart, TEXT("else")), Math(Graph, TEXT("BooleanAND"), Advancing, WindowReady));
+    auto* TakeSample = Branch(Graph, Pin(Regressed, TEXT("else")), Math(Graph, TEXT("BooleanAND"), Advancing, WindowReady));
     Finish(Pin(TakeSample, TEXT("else")));
 
     auto* NewRate = Math(Graph, TEXT("Divide_FloatFloat"), Delta, Age);
@@ -189,7 +256,7 @@ void MakeEstimate(UBlueprint* Blueprint)
     Pin(Calibrate, TEXT("Alpha"))->DefaultValue = ObservationWeight;
     // Preserve the previous measurement until the estimate and calibration have consumed it.
     const auto FinishSample = [&](UEdGraphPin* Exec) {
-        Finish(Rebase(Store(Graph, Exec, TEXT("LastSampleRate"), NewRate)));
+        Finish(Rebase(Store(Graph, Exec, TEXT("LastSampleRate"), NewRate)), false, true);
     };
     FinishSample(Store(Graph, Then(CanCalibrate), TEXT("Calibration"), Out(Calibrate)));
     FinishSample(Pin(CanCalibrate, TEXT("else")));

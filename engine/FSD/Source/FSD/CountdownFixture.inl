@@ -16,7 +16,7 @@ Value& FixtureParam(UFunction* Function, FStructOnScope& Args, const TCHAR* Name
     return *FixtureField<Property>(Function, Name)->template ContainerPtrToValuePtr<Value>(Args.GetStructMemory());
 }
 
-// Verify startup confidence, live speed changes, and interpolation between pulses.
+// Verify startup confidence, live speed changes, and reconciliation of the visible timer.
 bool VerifyCountdown(UClass* Controller)
 {
     auto* Actor = Controller->GetDefaultObject();
@@ -58,7 +58,9 @@ bool VerifyCountdown(UClass* Controller)
     bool bPassed = Matches(TEXT("starting estimate"), Estimate(Single, 0.18f, 10.0f, Nominal()), 12.3f);
     bPassed &= Matches(TEXT("nominal survives first slow sample"), Estimate(Single, 0.181f, 10.15f, Nominal()), 12.285f);
     bPassed &= Matches(TEXT("nominal survives disagreeing samples"), Estimate(Single, 0.19f, 10.30f, Nominal()), 12.15f);
-    bPassed &= Matches(TEXT("stable samples calibrate the nominal rate"), Estimate(Single, 0.20f, 10.45f, Nominal()), 12.4031f);
+    bPassed &= Matches(TEXT("first calibration does not raise the readout"), Estimate(Single, 0.20f, 10.45f, Nominal()), 12.15f);
+    bPassed &= Matches(TEXT("stable samples still calibrate the nominal rate"),
+        FixtureField<FFloatProperty>(Controller, TEXT("Calibration"))->GetPropertyValue_InContainer(Actor), 0.9675f);
     Single->userCount = 2;
     bPassed &= Matches(TEXT("join resets calibration at same progress"), Estimate(Single, 0.20f, 10.46f, Nominal()), 8.0f);
     Stats->FixtureSpeed = 1.25f;
@@ -74,8 +76,40 @@ bool VerifyCountdown(UClass* Controller)
     bPassed &= Matches(TEXT("disagreeing samples stay hidden"), Estimate(Generic, 0.31f, 21.0f, 0.0f), -1.0f);
     bPassed &= Matches(TEXT("consistent samples show a countdown"), Estimate(Generic, 0.41f, 21.5f, 0.0f), 2.95f);
     bPassed &= Matches(TEXT("between pulses"), Estimate(Generic, 0.41f, 21.75f, 0.0f), 2.70f);
-    bPassed &= Matches(TEXT("observed acceleration updates the visible countdown"), Estimate(Generic, 0.61f, 22.0f, 0.0f), 1.1818f);
+    bPassed &= Matches(TEXT("observed acceleration catches up without a sharp drop"), Estimate(Generic, 0.61f, 22.0f, 0.0f), 1.95f);
     bPassed &= Matches(TEXT("stale progress"), Estimate(Generic, 0.61f, 23.1f, 0.0f), -1.0f);
+
+    // A late, advancing sample and a later rollback both correct the actual baseline.
+    constexpr float FixedRate = 0.2f;
+    Estimate(Single, 0.20f, 30.0f, FixedRate);
+    Estimate(Single, 0.23f, 30.15f, FixedRate);
+    Estimate(Single, 0.26f, 30.30f, FixedRate);
+    bPassed &= Matches(TEXT("short extrapolation"), Estimate(Single, 0.26f, 30.45f, FixedRate), 3.55f);
+    bPassed &= Matches(TEXT("a late update cannot undo the displayed tenth"), Estimate(Single, 0.27f, 30.50f, FixedRate), 3.55f);
+    bPassed &= Matches(TEXT("small rollback keeps the readout in the same session"), Estimate(Single, 0.265f, 30.51f, FixedRate), 3.55f);
+    bPassed &= Matches(TEXT("returning to zero starts a new hold"), Estimate(Single, 0.0f, 30.52f, FixedRate), 5.0f);
+
+    Estimate(Generic, 0.10f, 40.0f, 0.0f);
+    Estimate(Generic, 0.20f, 41.0f, 0.0f);
+    bPassed &= Matches(TEXT("slow pulses still produce a countdown"), Estimate(Generic, 0.30f, 42.0f, 0.0f), 7.0f);
+    bPassed &= Matches(TEXT("long update interval has a bounded extrapolation"), Estimate(Generic, 0.30f, 42.80f, 0.0f), 6.5f);
+
+    const auto Display = [&](float Seconds, float Time, bool bNewSample, bool bRestart = false) {
+        auto* Function = Actor->FindFunction(TEXT("StabilizeEstimate"));
+        FStructOnScope Args(Function);
+        FixtureParam<FFloatProperty, float>(Function, Args, TEXT("Seconds")) = Seconds;
+        FixtureParam<FFloatProperty, float>(Function, Args, TEXT("Now")) = Time;
+        FixtureField<FBoolProperty>(Function, TEXT("NewSample"))->SetPropertyValue_InContainer(Args.GetStructMemory(), bNewSample);
+        FixtureField<FBoolProperty>(Function, TEXT("Restart"))->SetPropertyValue_InContainer(Args.GetStructMemory(), bRestart);
+        Actor->ProcessEvent(Function, Args.GetStructMemory());
+        return FixtureParam<FFloatProperty, float>(Function, Args, TEXT("Display"));
+    };
+    Display(2.33f, 50.00f, false, true);
+    bPassed &= Matches(TEXT("a one-tenth rebound stays below the rounding boundary"), Display(2.39f, 50.10f, true), 2.33f);
+    bPassed &= Matches(TEXT("first large upward correction waits"), Display(3.00f, 50.22f, true), 2.33f);
+    bPassed &= Matches(TEXT("a repeated HUD poll is not a new sample"), Display(3.00f, 50.25f, false), 2.33f);
+    bPassed &= Matches(TEXT("second independent sample permits a substantial correction"), Display(2.85f, 50.36f, true), 2.85f);
+    bPassed &= Matches(TEXT("completion bypasses display smoothing"), Display(0.0f, 50.37f, false), 0.0f);
     Pawn->PawnStatsComponent = nullptr;
     return bPassed;
 }

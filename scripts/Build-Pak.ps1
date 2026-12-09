@@ -4,7 +4,7 @@
 param(
     [string]$EngineRoot = (Join-Path $env:ProgramFiles 'Epic Games/UE_4.27'),
     [string]$BuildRoot = (Join-Path $PSScriptRoot '../../agent/codex/E-Countdown/build'),
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.3'
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
