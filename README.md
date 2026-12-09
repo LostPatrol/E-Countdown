@@ -1,6 +1,10 @@
 <!-- Describe the mod, installation, and how to build the Pak. -->
 # E-Countdown
 
+![E-Countdown showing 1.2 seconds remaining beneath the resupply progress bar](media/E-Countdown-cover-resupply-closeup.png)
+
+Cover footage by AestheticMirror. [Original gameplay clip](https://www.reddit.com/r/DeepRockGalactic/comments/1ohytcw/i_cant_believe_i_survived_this/)
+
 E-Countdown adds a live remaining-time estimate beneath Deep Rock Galactic’s hold-action progress bar. The centered label uses the bar’s fill color and scale and displays seconds as `12.3s`.
 
 The Windows Pak runs on the local client. It follows the dedicated hold bar and both stock interaction prompts. It uses the current interaction’s speed and cooperative state when available and estimates from the game’s progress for other actions.
