@@ -399,7 +399,7 @@ UEdGraphPin* StartTimer(UEdGraph* Graph, UEdGraphPin* Exec, const TCHAR* Functio
 }
 
 // Generate the only stateful runtime class and bind it to the loader lifecycle.
-UClass* MakeController(TArrayView<const HoldBarBinding> Bars, TArrayView<const StockHudBinding> Huds, UClass* LabelClass)
+UClass* MakeController(TArrayView<const HoldBarBinding> Bars, TArrayView<const StockHudBinding> Huds, UClass* LabelClass, UPawnStat* UsageSpeed)
 {
     auto* Blueprint = Make(CavePath, AActor::StaticClass());
     Member(Blueprint, TEXT("Label"), K2::PC_Object, LabelClass);
@@ -412,7 +412,7 @@ UClass* MakeController(TArrayView<const HoldBarBinding> Bars, TArrayView<const S
 
     MakeReadEstimate(Blueprint);
     MakeDisplayEstimate(Blueprint);
-    MakeNominalRate(Blueprint);
+    MakeNominalRate(Blueprint, UsageSpeed);
     MakeProgress(Blueprint);
     MakeBarLayout(Blueprint);
     MakeReadHud(Blueprint, Bars, Huds);

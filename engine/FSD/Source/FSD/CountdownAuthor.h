@@ -38,7 +38,13 @@ class UPawnStatsComponent : public UActorComponent
 public:
     // Return the fixture's effective stat multiplier.
     UFUNCTION(BlueprintPure)
-    float GetStatValue(UPawnStat* Stat) const { return FixtureSpeed; }
+    float GetStatValue(UPawnStat* Stat) const
+    {
+        return Stat == FixtureUsageStat ? FixtureUsageSpeed : FixtureSpeed;
+    }
+
+    UPawnStat* FixtureUsageStat = nullptr;
+    float FixtureUsageSpeed = 1.0f;
 
     // The fixture changes this value to model a live perk update.
     float FixtureSpeed = 1.0f;

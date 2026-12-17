@@ -17,12 +17,13 @@ Value& FixtureParam(UFunction* Function, FStructOnScope& Args, const TCHAR* Name
 }
 
 // Verify startup confidence, live speed changes, and reconciliation of the visible timer.
-bool VerifyCountdown(UClass* Controller)
+bool VerifyCountdown(UClass* Controller, UPawnStat* UsageSpeed)
 {
     auto* Actor = Controller->GetDefaultObject();
     auto* Single = NewObject<USingleUsableComponent>();
     auto* Pawn = GetMutableDefault<APlayerCharacter>();
     auto* Stats = NewObject<UPawnStatsComponent>();
+    Stats->FixtureUsageStat = UsageSpeed;
     Pawn->PawnStatsComponent = Stats;
     Single->UseSpeedStat = NewObject<UPawnStat>();
     Single->useDuration = 15.0f;
@@ -68,6 +69,18 @@ bool VerifyCountdown(UClass* Controller)
     Single->userCount = 1;
     bPassed &= Matches(TEXT("leave at same progress"), Estimate(Single, 0.20f, 10.48f, Nominal()), 9.6f);
     bPassed &= Matches(TEXT("completed"), Estimate(Single, 1.0f, 10.49f, Nominal()), 0.0f);
+
+    Stats->FixtureUsageSpeed = 1.1f;
+    Single->useDuration = 4.0f;
+    Stats->FixtureSpeed = 1.5f;
+    bPassed &= Matches(TEXT("usage speed with resupplier"), 1.0f / Nominal(), 4.0f / 1.65f);
+    Single->UseSpeedStat = nullptr;
+    bPassed &= Matches(TEXT("usage speed alone"), 1.0f / Nominal(), 4.0f / 1.1f);
+    Single->userCount = 2;
+    bPassed &= Matches(TEXT("usage speed with helper"), 1.0f / Nominal(), 4.0f / 1.65f);
+    Stats->FixtureUsageSpeed = 1.0f;
+    Single->userCount = 1;
+    bPassed &= Matches(TEXT("unmodified interaction"), 1.0f / Nominal(), 4.0f);
 
     // An action with no explicit duration still follows its observed progress.
     auto* Generic = NewObject<UContinuousUsableComponent>();

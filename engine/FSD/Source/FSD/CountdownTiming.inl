@@ -21,8 +21,8 @@ constexpr TCHAR MaximumDisplaySpeed[] = TEXT("3.0"); // Displayed seconds per ga
 constexpr TCHAR RestartProgress[] = TEXT("0.02");
 constexpr TCHAR MinimumRestartBaseline[] = TEXT("0.1");
 
-// Combine the object-specific use stat with the replicated number of contributors.
-void MakeNominalRate(UBlueprint* Blueprint)
+// Single uses multiply general usage speed, the optional action stat and group speed.
+void MakeNominalRate(UBlueprint* Blueprint, UPawnStat* UsageSpeed)
 {
     auto* Entry = Function(Blueprint, TEXT("GetNominalRate"));
     auto* Usable = Input(Entry, TEXT("Usable"), K2::PC_Object, UUsableComponentBase::StaticClass());
@@ -46,14 +46,20 @@ void MakeNominalRate(UBlueprint* Blueprint)
     auto* Base = Math(Graph, TEXT("Divide_FloatFloat"), GroupSpeed, Duration);
     auto* Stat = Read(Graph, Class, TEXT("UseSpeedStat"), Single);
     auto* Stats = Read(Graph, APlayerCharacter::StaticClass(), TEXT("PawnStatsComponent"), Pawn);
-    auto* HasStat = Branch(Graph, Then(Timed), Math(Graph, TEXT("BooleanAND"), Valid(Graph, Stat), Valid(Graph, Stats)));
-    ReturnFloat(Graph, Pin(HasStat, TEXT("else")), TEXT("Rate"), Base);
+    auto* HasStats = Branch(Graph, Then(Timed), Valid(Graph, Stats));
+    ReturnFloat(Graph, Pin(HasStats, TEXT("else")), TEXT("Rate"), Base);
 
-    auto* StatValue = Call(Graph, UPawnStatsComponent::StaticClass(), TEXT("GetStatValue"), nullptr, Stats);
-    Wire(Stat, StatValue, TEXT("Stat"));
-    auto* Positive = Math(Graph, TEXT("Greater_FloatFloat"), Out(StatValue), nullptr, ProgressEpsilon);
-    auto* Speed = Choose(Graph, Positive, Out(StatValue), nullptr, TEXT("1.0"));
-    ReturnFloat(Graph, Then(HasStat), TEXT("Rate"), Math(Graph, TEXT("Multiply_FloatFloat"), Base, Speed));
+    const auto Speed = [&](UEdGraphPin* Specific) {
+        auto* Getter = Call(Graph, UPawnStatsComponent::StaticClass(), TEXT("GetStatValue"), nullptr, Stats);
+        if (Specific) Wire(Specific, Getter, TEXT("Stat"));
+        else Pin(Getter, TEXT("Stat"))->DefaultObject = UsageSpeed;
+        auto* Positive = Math(Graph, TEXT("Greater_FloatFloat"), Out(Getter), nullptr, ProgressEpsilon);
+        return Choose(Graph, Positive, Out(Getter), nullptr, TEXT("1.0"));
+    };
+    auto* GeneralRate = Math(Graph, TEXT("Multiply_FloatFloat"), Base, Speed(nullptr));
+    auto* HasStat = Branch(Graph, Then(HasStats), Valid(Graph, Stat));
+    ReturnFloat(Graph, Pin(HasStat, TEXT("else")), TEXT("Rate"), GeneralRate);
+    ReturnFloat(Graph, Then(HasStat), TEXT("Rate"), Math(Graph, TEXT("Multiply_FloatFloat"), GeneralRate, Speed(Stat)));
 }
 
 // Read the stock HUD's interaction fraction, with a repair-specific progress source.

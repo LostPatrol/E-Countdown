@@ -1,0 +1,6 @@
+{
+  "project": "E-Countdown",
+  "mission": "Sandbox",
+  "install": {"Host": {"package": "../dist/E-Countdown-v1.1.1.zip"}},
+  "script": "usage.js"
+}

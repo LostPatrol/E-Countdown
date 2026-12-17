@@ -114,6 +114,15 @@ using KString = UKismetStringLibrary;
 
 #include "CountdownGraph.inl"
 
+void SaveAsset(UObject* Asset)
+{
+    auto* Package = Asset->GetOutermost();
+    FAssetRegistryModule::AssetCreated(Asset);
+    Package->MarkPackageDirty();
+    check(UPackage::SavePackage(Package, Asset, RF_Public | RF_Standalone,
+        *FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension())));
+}
+
 // Compile a generated graph and optionally save its package for cooking.
 void Compile(UBlueprint* Blueprint, bool bSave = false)
 {
@@ -122,11 +131,7 @@ void Compile(UBlueprint* Blueprint, bool bSave = false)
     FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Log);
     checkf(Log.NumErrors == 0 && Blueprint->Status != BS_Error, TEXT("Could not compile %s"), *Blueprint->GetPathName());
     if (!bSave) return;
-    auto* Package = Blueprint->GetOutermost();
-    FAssetRegistryModule::AssetCreated(Blueprint);
-    Package->MarkPackageDirty();
-    check(UPackage::SavePackage(Package, Blueprint, RF_Public | RF_Standalone,
-        *FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension())));
+    SaveAsset(Blueprint);
 }
 
 // Create either a viewport widget or a loader actor at its final package path.
@@ -299,9 +304,13 @@ int32 UCountdownAuthorCommandlet::Main(const FString& Params)
     for (const auto& Layout : StockHudLayouts)
         StockHuds.Add(MakeStockHud(Layout, Bars));
     auto* Label = MakeLabel();
-    auto* Controller = MakeController(Bars, StockHuds, Label);
+    // This editor stub gives the cooked graph a reference to the game's asset.
+    auto* UsageSpeed = NewObject<UPawnStat>(CreatePackage(TEXT("/Game/GameElements/PawnStats/PST_UsageSpeed")),
+        TEXT("PST_UsageSpeed"), RF_Public | RF_Standalone);
+    SaveAsset(UsageSpeed);
+    auto* Controller = MakeController(Bars, StockHuds, Label, UsageSpeed);
     Compile(Make(RigPath, Controller), true);
-    if (!VerifyCountdown(Controller) || !VerifyHudBinding(Controller, Bars, StockHuds, Label)) return 1;
+    if (!VerifyCountdown(Controller, UsageSpeed) || !VerifyHudBinding(Controller, Bars, StockHuds, Label)) return 1;
     if (FParse::Param(*Params, TEXT("VerifyHudRendering")) &&
         !VerifyHudRendering(Controller, Bars, StockHuds[0], Label)) return 1;
     UE_LOG(LogTemp, Display, TEXT("E_COUNTDOWN_GENERATED"));
